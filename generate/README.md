@@ -24,6 +24,10 @@ docker run --rm news-generator:local --help
 
 사용할 모델 ID는 기사 생성용 `google/gemini-2.5-flash`, 썸네일용 `black-forest-labs/flux.2-klein-4b`입니다. Gemini는 `POST /api/v1/chat/completions`에 JSON Schema를 전달합니다. FLUX는 `POST /api/v1/images`로 16:9 PNG 한 장을 요청하고 `data[0].b64_json`을 디코딩한 뒤 640×360 PNG로 저장합니다.
 
+기사 생성 프롬프트는 지정 대분류·중분류에 맞는 주제와 본문에 등장하는 구체적인
+키워드 태그 3~8개를 요청합니다. 분류·발행일·생성 지시는 하나의 문자열로 연결해
+OpenRouter 요청의 `messages[].content`에 전달합니다.
+
 모델 ID와 API 키를 환경변수에 준비한 다음 기사 1건을 생성합니다. 생성 결과는 호스트의 `news-output` 폴더에 보관합니다.
 
 ```bash
