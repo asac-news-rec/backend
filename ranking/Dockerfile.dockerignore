@@ -1,0 +1,7 @@
+# backend 루트를 빌드 컨텍스트로 사용하고 실행 코드와 의존성만 포함합니다.
+**
+!pyproject.toml
+!uv.lock
+!ranking/
+!ranking/__init__.py
+!ranking/build_news_rankings.py

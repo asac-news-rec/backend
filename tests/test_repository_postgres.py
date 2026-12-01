@@ -1,4 +1,4 @@
-from app.repository import fetch_news, fetch_news_detail, set_like,save_news_impressions
+from app.repository import fetch_liked_news, fetch_news, fetch_news_detail, set_like,save_news_impressions
 from datetime import datetime, timezone
 from uuid import uuid7
 import pytest
@@ -19,6 +19,73 @@ def test_fetch_news_filters_by_category_and_subcategory_in_newest_order(
 
     assert [article["article_id"] for article in articles] == ["stock-new", "stock-old"]
     assert not has_more
+
+
+def test_fetch_liked_news_counts_recent_likes_and_filters_articles(postgres_connection):
+    insert_articles(postgres_connection, [
+        ("liked-old", "인기 기사", "경제", "증권", "2026-11-01T00:00:00Z"),
+        ("tie-b", "동점 B", "경제", "증권", "2026-11-02T00:00:00Z"),
+        ("tie-a", "동점 A", "경제", "증권", "2026-11-02T00:00:00Z"),
+        ("tie-z", "동점 이전 기사", "경제", "증권", "2026-11-01T00:00:00Z"),
+        ("zero-new", "최근 기사", "경제", "증권", "2026-11-04T00:00:00Z"),
+        ("estate", "다른 중분류", "경제", "부동산", "2026-11-05T00:00:00Z"),
+        ("politics", "다른 대분류", "정치", "증권", "2026-11-05T00:00:00Z"),
+    ])
+    postgres_connection.execute(
+        "UPDATE public.news_articles SET tags = '[\"AI\", \"반도체\"]'::jsonb WHERE id = %s",
+        ("liked-old",),
+    )
+    with postgres_connection.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO public.article_likes (reader_id, article_id, liked_at)
+            VALUES (%s, %s, CURRENT_TIMESTAMP + %s::interval)
+            """,
+            [
+                ("viewer", "liked-old", "-1 hour"),
+                ("reader-b", "liked-old", "-24 hours"),
+                ("reader-c", "tie-b", "-1 hour"),
+                ("reader-c", "tie-a", "-1 hour"),
+                ("reader-c", "tie-z", "-1 hour"),
+                ("viewer", "zero-new", "-25 hours"),
+                ("future-reader", "zero-new", "1 hour"),
+                ("viewer", "estate", "-1 hour"),
+                ("viewer", "politics", "-1 hour"),
+            ],
+        )
+    set_like(postgres_connection, "cancelled-reader", "tie-a", True)
+    set_like(postgres_connection, "cancelled-reader", "tie-a", False)
+
+    articles, has_more = fetch_liked_news(
+        postgres_connection, "viewer", category="경제", subcategory="증권",
+    )
+
+    assert [article["article_id"] for article in articles] == [
+        "liked-old", "tie-b", "tie-a", "tie-z", "zero-new",
+    ]
+    assert [article["like_count"] for article in articles] == [2, 1, 1, 1, 0]
+    assert [article["is_liked"] for article in articles] == [True, False, False, False, True]
+    assert articles[0]["category"] == "경제"
+    assert articles[0]["subcategory"] == "증권"
+    assert articles[0]["tags"] == ["AI", "반도체"]
+    assert "paragraphs" not in articles[0]
+    assert not has_more
+
+
+@pytest.mark.parametrize("article_count", [0, 20, 21])
+def test_fetch_liked_news_limits_results_and_reports_more(postgres_connection, article_count):
+    insert_articles(postgres_connection, [
+        (f"article-{index:02d}", "기사", "경제", None, "2026-11-01T00:00:00Z")
+        for index in range(article_count)
+    ])
+
+    articles, has_more = fetch_liked_news(postgres_connection, "viewer")
+
+    assert len(articles) == min(article_count, 20)
+    assert has_more is (article_count > 20)
+    assert [article["article_id"] for article in articles] == [
+        f"article-{index:02d}" for index in range(article_count - 1, -1, -1)
+    ][:20]
 
 
 def test_detail_returns_body_and_reader_specific_like(postgres_connection):

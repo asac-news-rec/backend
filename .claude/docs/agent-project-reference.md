@@ -1,6 +1,6 @@
 # 에이전트 프로젝트 참조
 
-> Last Updated: 2026-11-23
+> Last Updated: 2026-11-25
 
 백엔드 저장소의 구조, 파일별 책임과 팀 소유권을 설명합니다.
 상태 표기(**[현재]** / **[계획]** / **[미정]**)는 [AGENTS.md](../../AGENTS.md)를 따릅니다.
@@ -11,13 +11,14 @@
 | --- | --- |
 | `app/main.py` | FastAPI 라우트와 요청·응답 처리 |
 | `app/config.py`, `app/db.py` | DB 환경변수와 PostgreSQL 연결 |
-| `app/repository.py` | 피드·카테고리 조회와 좋아요·변경 이력 처리 |
-| `logging/` | 후속 배포를 위해 로컬에 보관한 반환 로그 코드와 테스트 |
+| `app/repository.py` | 피드·카테고리 조회, 좋아요·변경 이력 처리, `news_impressions` 반환 로그 저장 |
+| `logging/` (Git 추적 제외) | 이전 파일 로그 코드와 테스트의 로컬 보관 위치. 현재 API에서 사용하지 않음 |
 | `compose.yaml`, `.env.example` | 로컬 PostgreSQL 18·FastAPI 실행과 환경변수 예시. Nginx 서비스는 주석 처리 |
 | `Dockerfile`, `pyproject.toml`, `uv.lock` | Python 3.14 기반 FastAPI 이미지와 잠금 의존성 |
-| `tests/`, `pytest.ini` | 백엔드 API와 PostgreSQL 조회 검증 |
+| `tests/`, `pytest.ini` | 백엔드 API, PostgreSQL 조회 및 피드 반환 로그 저장·실패 응답 검증 |
 | `generate/`, `exports/README.md` | 기사·썸네일 생성, 기사 적재, 별도로 전달받는 DB 백업의 복원 안내 |
-| `.github/workflows/` | 브랜치 이름 검사, 백엔드 CI, Cloud Run CD |
+| `ranking/` | 뉴스 순위 집계 로직·작업 이미지·DB 테스트·실행 안내. 실행 DAG·Pod 템플릿은 `data-ml-pipeline/dags` 소유 |
+| `.github/workflows/` | 브랜치 이름 검사, 백엔드 CI, Cloud Run CD, 순위 집계 이미지 검사(`ranking_ci.yml`)·업로드(`ranking_cd.yml`) |
 | `.github/scripts/smoke-containers.sh` | FastAPI 컨테이너 직접 실행 및 OpenAPI 응답 검사 |
 | `.github/ISSUE_TEMPLATE/`, `.github/PULL_REQUEST_TEMPLATE.md` | 이슈와 PR 양식 |
 | `AGENTS.md`, `.claude/docs/`, `CONTRIBUTING.md` | 에이전트 진입 문서, 상세 가이드, 협업 규칙 |
@@ -43,7 +44,7 @@
 
 - 로컬 실행은 루트 `compose.yaml`로 PostgreSQL과 FastAPI를 띄웁니다.
   FastAPI 직접 호출은 `127.0.0.1:8000`이며, 로컬 화면·썸네일 연동은 README를 따릅니다.
-- 백엔드 CI/CD는 FastAPI 이미지만 빌드·검사합니다. CD는 이를 Artifact Registry에
+- FastAPI CI/CD는 FastAPI 이미지를 빌드·검사합니다. CD는 이를 Artifact Registry에
   올리고 기존 Cloud Run 서비스 `news-feed`의 `fastapi` 이미지만 갱신합니다.
   Nginx 이미지와 `/api/` 프록시 설정은 `frontend`에서 관리합니다.
 - Cloud SQL, IAM, 네트워크 등 GCP 리소스 정의는 `infra`에서 관리합니다.
@@ -51,6 +52,12 @@
   신규 서비스 구성이나 해당 설정 변경은 인프라 담당자와 별도로 진행합니다.
 - 기사·이미지 생성과 기사 적재는 `generate/`에서 진행합니다. API는 PostgreSQL에 저장된
   기사와 `image_url`을 조회합니다.
+- 뉴스 순위 집계는 `ranking/`의 Python 코드와 전용 이미지에서 처리합니다.
+  `ranking_ci.yml`은 PR·`main`에서 이미지·임시 PostgreSQL을 검사합니다.
+  `ranking_cd.yml`은 릴리스·`main` 수동 실행에서 CI 성공을 확인하고 이미지를 빌드·검사·
+  업로드합니다. 운영 Airflow Variable 변경은 별도입니다.
+  Airflow 실행 DAG·Pod 템플릿만 `data-ml-pipeline/dags`에 두며, 집계 코드·이미지·DB 테스트를
+  pipeline 저장소로 옮기지 않습니다. 운영 테이블·권한과 배포 검증은 별도로 확인합니다.
 
 실행 명령과 GitHub 설정 이름은 [백엔드 README](../../README.md), 클라우드 리소스와의
 경계는 [Terraform 참조](agent-terraform-reference.md)를 참고합니다.

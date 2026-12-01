@@ -148,6 +148,30 @@ def postgres_connection(postgres_test_dsn):
                     )
                     """
                 )
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS public.news_ranking_snapshots (
+                        snapshot_at TIMESTAMPTZ PRIMARY KEY,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS public.news_rankings (
+                        snapshot_at TIMESTAMPTZ NOT NULL
+                            REFERENCES public.news_ranking_snapshots(snapshot_at)
+                            ON DELETE CASCADE,
+                        ranking_type TEXT NOT NULL
+                            CHECK (ranking_type IN ('popular', 'likes', 'trending')),
+                        article_id TEXT NOT NULL,
+                        rank_position BIGINT NOT NULL CHECK (rank_position > 0),
+                        score BIGINT NOT NULL CHECK (score >= 0),
+                        PRIMARY KEY (snapshot_at, ranking_type, rank_position),
+                        UNIQUE (snapshot_at, ranking_type, article_id)
+                    )
+                    """
+                )
             yield connection
 
 

@@ -1,0 +1,46 @@
+# 순위 집계 SQL과 실제 작업 이미지를 임시 PostgreSQL에서 검증합니다.
+name: ranking-ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ranking:
+    name: Ranking image and database tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RANKING_TEST_IMAGE: news-ranking:ci-check
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v9.0.0
+        with:
+          version: "0.13.7"
+
+      - name: Install Python 3.14
+        run: uv python install 3.14
+
+      - name: Install ranking dependencies
+        run: uv sync --locked --only-group ranking --no-install-project
+
+      - name: Build ranking image
+        run: docker build --platform linux/amd64 -f ranking/Dockerfile -t "$RANKING_TEST_IMAGE" .
+
+      - name: Check ranking entry point
+        run: docker run --rm "$RANKING_TEST_IMAGE"
+
+      - name: Verify SQL and image with isolated PostgreSQL 16
+        run: uv run --no-sync python ranking/tests/verify_postgres.py

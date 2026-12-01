@@ -1,11 +1,20 @@
-# import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import os
 from typing import Annotated
 from uuid import uuid7
 from pydantic import AwareDatetime, BaseModel, Field, field_serializer
-from .repository import ArticleNotFound, fetch_news, set_like, fetch_big_category, fetch_sub_category, fetch_news_detail,save_news_impressions
+from .repository import (
+    ArticleNotFound,
+    fetch_news,
+    fetch_ranked_news,
+    set_like,
+    fetch_big_category,
+    fetch_sub_category,
+    fetch_news_detail,
+    save_news_impressions,
+    save_article_view,
+)
 
 import psycopg
 from fastapi import APIRouter, Cookie, Depends, FastAPI, HTTPException, Request, Response
@@ -13,19 +22,8 @@ from fastapi.responses import JSONResponse
 from itsdangerous import BadData, URLSafeTimedSerializer
 from psycopg_pool import PoolTimeout
 from .db import connect, database_pool
-# 반환 로그 구현은 루트 logging/에 보관합니다. 아래는 기존 연결 코드입니다.
-# from .logging.feed_log import prepare_log_directory, write_feed_log
+from typing import Literal
 
-# logger = logging.getLogger(__name__)
-
-
-# @asynccontextmanager
-# async def lifespan(app: FastAPI):
-#     try:
-#         prepare_log_directory()
-#     except OSError:
-#         logger.exception("뉴스 로그 대기 폴더 준비 실패")
-#     yield
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -113,10 +111,27 @@ class FeedCursor(BaseModel):
     returned_count: int = Field(ge=1)
 
 
-class FeedRequest(BaseModel):
+class RankedFeedCursor(BaseModel):
+    sort_by: Literal["popular", "likes", "trending"]
+    snapshot_at: AwareDatetime
+    rank_position: int = Field(ge=1)
+    returned_count: int = Field(ge=1)
     category: str | None = None
     subcategory: str | None = None
-    cursor: FeedCursor | None = None
+
+
+class FeedRequest(BaseModel):
+    sort_by: Literal[
+        "latest",
+        "popular",
+        "likes",
+        "trending",
+        "recommended",
+    ] = "latest"
+
+    category: str | None = None
+    subcategory: str | None = None
+    cursor: FeedCursor | RankedFeedCursor | None = None
 
 
 class FeedItem(BaseModel):
@@ -150,7 +165,7 @@ class FeedResponse(BaseModel):
     request_id: str
     served_at: str = Field(json_schema_extra={"format": "date-time"})
     items: list[FeedItem]
-    next_cursor: FeedCursor | None
+    next_cursor: FeedCursor | RankedFeedCursor | None
 
 
 class CategoryResponse(BaseModel):
@@ -197,23 +212,30 @@ def news_feed_detail(
                 article_id,
                 reader_id
             )
+            if content is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail="기사를 찾을 수 없습니다.",
+            )
+
+            view_id = uuid7()
+            save_article_view(conn,
+                            view_id,
+                            reader_id,
+                            article_id)
+
     except psycopg.Error as exc:
         raise HTTPException(
             status_code=503,
             detail="뉴스조회에 실패하였습니다.",
         ) from exc
-    
-    if content is None:
-        raise HTTPException(
-            status_code=404,
-            detail="기사를 찾을 수 없습니다.",
-        )
+
+
     response = {
         "request_id": str(uuid7()),
         "served_at": datetime.now(timezone.utc).isoformat(),
         "content": content,
     }
-
     return response
 
 
@@ -227,21 +249,73 @@ def news_feed(
 
 
 def build_feed_response(body: FeedRequest, reader_id: str):
-    after = None
-    returned_count = 0
-    if body.cursor is not None:
-        after = (body.cursor.published_at, body.cursor.article_id)
-        returned_count = body.cursor.returned_count
+    cursor = body.cursor
+
+    if body.sort_by == "latest":
+        if cursor is not None and not isinstance(cursor, FeedCursor):
+            raise HTTPException(
+                status_code=422,
+                detail="최신순에 맞는 커서가 필요합니다.",
+            )
+    elif body.sort_by in ("popular", "likes", "trending"):
+        if cursor is not None:
+            if not isinstance(cursor, RankedFeedCursor):
+                raise HTTPException(
+                    status_code=422,
+                    detail="순위 조회에 맞는 커서가 필요합니다.",
+                )
+            if (
+                cursor.sort_by != body.sort_by
+                or cursor.category != body.category
+                or cursor.subcategory != body.subcategory
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="조회 조건을 변경했다면 cursor 없이 다시 조회해 주세요.",
+                )
+    else:
+        raise HTTPException(
+            status_code=503,
+            detail="추천순을 사용할 수 없습니다.",
+        )
+
+    returned_count = cursor.returned_count if cursor is not None else 0
 
     try:
         with connect() as conn:
-            items, has_more = fetch_news(
-                conn,
-                reader_id,
-                category=body.category,
-                subcategory=body.subcategory,
-                after=after,
-            )
+            if body.sort_by == "latest":
+                after = (
+                    (cursor.published_at, cursor.article_id)
+                    if cursor is not None
+                    else None
+                )
+                items, has_more = fetch_news(
+                    conn,
+                    reader_id,
+                    category=body.category,
+                    subcategory=body.subcategory,
+                    after=after,
+                )
+            else:
+                items, has_more = fetch_ranked_news(
+                    conn,
+                    reader_id,
+                    ranking_type=body.sort_by,
+                    category=body.category,
+                    subcategory=body.subcategory,
+                    snapshot_at=cursor.snapshot_at if cursor is not None else None,
+                    after_rank=cursor.rank_position if cursor is not None else 0,
+                )
+    except LookupError as exc:
+        if cursor is not None:
+            raise HTTPException(
+                status_code=410,
+                detail="순위 조회가 만료되었습니다. cursor 없이 새 목록을 조회해 주세요.",
+            ) from exc
+        raise HTTPException(
+            status_code=503,
+            detail="사용할 수 있는 집계 순위가 아직 없습니다.",
+        ) from exc
     except psycopg.Error as exc:
         raise HTTPException(
             status_code=503,
@@ -254,13 +328,24 @@ def build_feed_response(body: FeedRequest, reader_id: str):
 
     next_cursor = None
     if has_more:
-        # 실제 응답에 포함된 마지막 기사부터 다음 페이지를 이어 간다.
         last_item = items[-1]
-        next_cursor = FeedCursor(
-            published_at=last_item["published_at"],
-            article_id=last_item["article_id"],
-            returned_count=returned_count + len(items),
-        )
+        next_count = returned_count + len(items)
+
+        if body.sort_by == "latest":
+            next_cursor = FeedCursor(
+                published_at=last_item["published_at"],
+                article_id=last_item["article_id"],
+                returned_count=next_count,
+            )
+        else:
+            next_cursor = RankedFeedCursor(
+                sort_by=body.sort_by,
+                snapshot_at=last_item["snapshot_at"],
+                rank_position=last_item["rank_position"],
+                returned_count=next_count,
+                category=body.category,
+                subcategory=body.subcategory,
+            )
 
     response = {
         "request_id": str(uuid7()),
@@ -268,18 +353,16 @@ def build_feed_response(body: FeedRequest, reader_id: str):
         "items": items,
         "next_cursor": next_cursor,
     }
+
     try:
         with connect() as conn:
-            save_news_impressions(
-                conn,
-                reader_id,
-                response
-            )
+            save_news_impressions(conn, reader_id, response)
     except psycopg.Error as exc:
         raise HTTPException(
             status_code=503,
             detail="뉴스 전송내역 저장에 실패하였습니다.",
         ) from exc
+
     return response
 
 

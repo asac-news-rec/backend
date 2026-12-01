@@ -106,6 +106,8 @@ GitHub의 `main` 보호 규칙과 필수 체크가 실제로 켜져 있는지는
 | --- | --- |
 | [branch-name-policy.yml](../../.github/workflows/branch-name-policy.yml) | PR 브랜치 이름 형식 검사 |
 | [ci.yml](../../.github/workflows/ci.yml) | PR 및 `main` 푸시에서 `pytest` 실행. PR에서는 FastAPI 이미지 단독 스모크 테스트도 실행 |
+| [ranking_ci.yml](../../.github/workflows/ranking_ci.yml) | PR·`main` 푸시에서 순위 이미지와 임시 PostgreSQL 16 검사 |
+| [ranking_cd.yml](../../.github/workflows/ranking_cd.yml) | 릴리스·`main` 수동 실행에서 해당 커밋의 순위 집계 `main` CI 확인과 이번 실행의 이미지·DB 검사 통과 후 같은 이미지를 Artifact Registry에 업로드 |
 | [release-drafter.yml](../../.github/workflows/release-drafter.yml) | `main` 푸시에서 릴리스 초안 갱신 |
 | [cd.yml](../../.github/workflows/cd.yml) | 릴리스 공개 후 태그 커밋의 `main` 푸시 CI 성공을 확인하고 FastAPI 이미지만 업로드·갱신 |
 
@@ -115,6 +117,12 @@ GitHub의 `main` 보호 규칙과 필수 체크가 실제로 켜져 있는지는
 Nginx와 서비스 설정은 유지하며, 프록시·화면 연동은 별도 확인합니다.
 백엔드 이미지는 공개한 릴리스 태그의 커밋으로 빌드합니다.
 최초 구성·동시 배포 주의사항·롤백은 [배포 안내](../../README.md#cloud-run-배포)를 따릅니다.
+
+순위 집계 이미지 업로드는 Cloud Run CD와 별도이며 Airflow 설정을 바꾸지 않습니다.
+Actions Summary의 주소를 운영 Variable `ranking_work_image`에 등록하고 새 Pod를 확인합니다.
+이전 이미지로 롤백할 때도 Variable 주소를 되돌립니다. 검사에는 운영 DB·GCP 인증이
+필요하지 않으며, 업로드 단계만 기존 `GCP_SA_KEY`와 이미지 저장소 Variables를 사용합니다.
+상세 검증·비용은 [순위 집계 안내](../../ranking/README.md)를 따릅니다.
 
 ## 충돌과 후속 수정
 

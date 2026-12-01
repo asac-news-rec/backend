@@ -12,6 +12,7 @@ ASAC 뉴스 추천 시스템의 FastAPI 서버입니다. 뉴스 피드와 카테
 | [`tests/`](tests/) · [`pytest.ini`](pytest.ini) | API 테스트와 PostgreSQL 조회 통합 테스트 |
 | [`pyproject.toml`](pyproject.toml) · [`uv.lock`](uv.lock) | Python 3.14 의존성과 생성·테스트 그룹, 고정된 패키지 버전 |
 | [`generate/`](generate/) · [`exports/`](exports/) | 기사·썸네일 생성, 기사 적재, DB 백업과 복원 |
+| [`ranking/`](ranking/README.md) | 뉴스 순위 집계 실행 코드·작업 이미지·DB 테스트 |
 | [`.github/workflows/`](.github/workflows/) | PR 브랜치 이름 검사, 백엔드 CI, Cloud Run CD |
 
 ## 로컬 실행
@@ -140,12 +141,41 @@ HTTP 503과 `뉴스 전송내역 저장에 실패하였습니다.`를 반환합�
 
 ### 뉴스 피드 페이지 조회
 
-`POST /v1/news/feed`의 첫 요청은 서명 쿠키와 필요한 카테고리 필터를 보냅니다.
-필터를 생략할 경우 JSON 본문은 `{}`입니다.
-다음 페이지가 있으면 응답의 `next_cursor`에 마지막 기사의 발행 시각과 ID,
-지금까지 반환한 기사 수가 담깁니다. 같은 필터를 유지하고 이 객체를 다음 요청의
-`cursor`에 그대로 넣습니다. `next_cursor`가 `null`이면 마지막 페이지입니다.
+`POST /v1/news/feed`의 첫 요청은 서명 쿠키와 `sort_by`, 필요한 카테고리 필터를
+보냅니다. `sort_by` 기본값은 `latest`이며, 필터를 생략할 경우 JSON 본문은 `{}`입니다.
+
+| `sort_by` | 조회 기준 |
+| --- | --- |
+| `latest` | 기존 기사 테이블의 발행 시각·기사 ID 내림차순 |
+| `popular` | 집계된 최근 24시간의 기사별 조회 고객 수 순위 |
+| `likes` | 집계된 최근 24시간에 등록되어 유지 중인 좋아요 수 순위 |
+| `trending` | 집계된 최근 5분의 기사별 조회 횟수 순위 |
+| `recommended` | 추론 서버 연결 전이므로 현재 HTTP 503 반환 |
+
+다음 페이지가 있으면 응답의 `next_cursor`를 다음 요청의 `cursor`에 그대로 넣습니다.
+최신순 커서는 기존의 `published_at`, `article_id`, `returned_count`를 유지합니다.
+나머지 세 순위의 커서는 `sort_by`, `snapshot_at`, `rank_position`,
+`returned_count`, `category`, `subcategory`를 담습니다. `rank_position`은 마지막으로
+반환한 기사의 저장된 순위이며 누적 반환 건수와 다를 수 있습니다.
+순위 페이지를 이어 받을 때는 정렬·카테고리 조건을 유지해야 하며,
+조건을 바꿀 때는 `cursor`를 빼고 새 목록을 시작합니다. 조건이 다른 순위 커서는
+HTTP 422로 거절합니다. `next_cursor`가 `null`이면 마지막 페이지입니다.
 페이지당 최대 20건을 반환하며, `position`은 이전 페이지의 마지막 순번부터 이어집니다.
+
+**[현재 코드]** 순위 조회는 `public.news_ranking_snapshots`에서 집계 버전을 선택하고
+`public.news_rankings`의 해당 종류·버전에 저장된 결과를 읽습니다. API 요청마다
+원본 기록을 집계하지 않습니다. 첫 조회에서 집계 버전이 없으면 HTTP 503,
+다음 조회에서 지정한 버전이 삭제되어 없으면 HTTP 410을 반환합니다.
+410을 받은 프론트는 기존 목록을 비우고 `cursor` 없이 다시 조회합니다.
+최신 버전의 해당 순위가 0건이면 빈 목록을 반환하며 이전 버전으로 대체하지 않습니다.
+
+**[준비 필요]** 운영 테이블 생성과 조회 권한 부여는 인프라 요청으로 준비합니다.
+집계 로직과 작업 이미지는 이 저장소의 [`ranking/`](ranking/README.md)에서 관리하며,
+실행 DAG와 Pod 템플릿은 `data-ml-pipeline/dags`에서 관리합니다.
+과거 버전 자동 정리는 아직 구현하지 않았습니다.
+제안한 1시간 보관과 시간 기준 만료 검사는 아직 이 조회 연결에 포함되지 않았습니다.
+이번 변경은 기존 DB에 순위 결과 조회를 추가하며 신규 클라우드 리소스는 만들지 않습니다.
+API 롤백 시 이전 백엔드 이미지로 되돌리고 프론트는 `latest`로 새 목록을 조회합니다.
 
 이 API 변경을 배포할 때는 프론트 API 클라이언트도 `cursor`와 `next_cursor`를 사용하고,
 피드나 좋아요를 호출하기 전에 익명 독자 쿠키를 발급받아야 합니다.
@@ -153,6 +183,10 @@ HTTP 503과 `뉴스 전송내역 저장에 실패하였습니다.`를 반환합�
 로컬 PostgreSQL 데이터는 `asac-news-backend-postgres-data` 볼륨에 저장됩니다. 서비스만 멈출 때는 `docker compose stop`을 사용합니다. `docker compose down -v`는 DB 볼륨도 삭제합니다. 초기 DB 계정과 비밀번호는 빈 볼륨을 처음 시작할 때 적용됩니다.
 
 ## 검증
+
+순위 집계의 실행·이미지 빌드·격리된 PostgreSQL 검증은
+[`ranking/README.md`](ranking/README.md)를 참고합니다.
+순위 집계용 의존성은 루트 `pyproject.toml`의 `ranking` 그룹과 `uv.lock`으로 관리합니다.
 
 ```bash
 uv python install 3.14
@@ -174,6 +208,15 @@ git diff --check
 로컬에서 PostgreSQL 통합 테스트를 실행하려면 테스트용 임시 PostgreSQL의 접속 문자열을 `POSTGRES_TEST_DSN`으로 지정합니다. 지정하지 않으면 PostgreSQL을 사용하는 테스트를 건너뜁니다.
 
 [백엔드 CI](.github/workflows/ci.yml)는 PR과 `main` 푸시에서 테스트 전용 PostgreSQL 18을 시작하고 `pytest`를 실행합니다. PR에서는 FastAPI 이미지 하나를 빌드해 [스모크 테스트](.github/scripts/smoke-containers.sh)를 실행합니다. 스크립트는 임시 컨테이너의 8000번 포트에서 `/openapi.json`의 HTTP 200과 `POST /v1/news/feed` 정의를 확인한 뒤 컨테이너와 임시 파일을 정리합니다. Nginx·화면 파일·DB 연결은 이 스크립트의 검사 대상이 아닙니다.
+
+[순위 집계 CI](.github/workflows/ranking_ci.yml)는 PR과 `main` 푸시에서 전용 이미지를
+빌드하고 임시 PostgreSQL 16으로 SQL·저장·재시도·롤백과 실제 컨테이너 실행을 검증합니다.
+[순위 집계 CD](.github/workflows/ranking_cd.yml)는 릴리스 공개 또는 `main` 수동 실행에서
+해당 커밋의 `main` 순위 집계 CI 성공을 확인하고, 이번 실행에서 빌드·DB 검사한 이미지를
+`news-ranking:<전체 커밋 SHA>`로 업로드합니다.
+기존 Actions Variables `GCP_PROJECT`·`AR_REGION`·`AR_REPOSITORY`와 Secret `GCP_SA_KEY`를
+사용합니다. 결과 주소를 Airflow의 `ranking_work_image`에 등록하는 단계는 별도입니다.
+검사 범위·비용·롤백은 [순위 집계 안내](ranking/README.md#github-actions-검사와-이미지-업로드)를 참고합니다.
 
 ## Cloud Run 배포
 
@@ -317,3 +360,15 @@ v2에서 호환되지 않는 변경을 도입할 때는 별도 라우터·모델
 배포 전에 프론트가 `/api/v1/news/feed`와 상세 조회를 사용하도록 전환됐는지 확인합니다.
 상세 SQL은 `tests/test_repository_postgres.py`에서 실제 PostgreSQL로 본문·독자별 좋아요·
 좋아요 해제·미존재 기사를 검증합니다. 기존 CI의 임시 PostgreSQL 환경에서 자동 실행합니다.
+
+### 집계 순위 조회 함수
+
+[현재 코드] `app/repository.py`의 `fetch_ranked_news()`를 피드 API에 연결했습니다.
+`popular`, `likes`, `trending`이 같은 조회 함수를 사용하며 `ranking_type`으로 구분합니다.
+반환값은 `(최대 20건의 기사 목록, 추가 결과 유무)`입니다. 반환 행의 `snapshot_at`과
+`rank_position`으로 다음 페이지 커서를 만들며, `is_liked`는 현재 독자의 좋아요 상태입니다.
+집계 점수 `ranking_score`는 추론 서버의 예측 점수와 구분하며 피드 반환 로그의
+`score`에 저장하지 않습니다.
+
+직접 집계하는 기존 `fetch_liked_news()`는 남아 있지만 피드 API에서는 사용하지 않습니다.
+요청·커서 형식과 운영 준비 사항은 [페이지 조회 안내](#뉴스-피드-페이지-조회)를 따릅니다.
