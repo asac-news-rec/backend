@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse
 from itsdangerous import BadData, URLSafeTimedSerializer
 from psycopg_pool import PoolTimeout
 from .db import connect, database_pool
+from .recommendation import build_recommended_feed_response
 from typing import Literal
 
 
@@ -131,7 +132,7 @@ class FeedRequest(BaseModel):
 
     category: str | None = None
     subcategory: str | None = None
-    cursor: FeedCursor | RankedFeedCursor | None = None
+    cursor: FeedCursor | RankedFeedCursor | str | None = None
 
 
 class FeedItem(BaseModel):
@@ -165,7 +166,7 @@ class FeedResponse(BaseModel):
     request_id: str
     served_at: str = Field(json_schema_extra={"format": "date-time"})
     items: list[FeedItem]
-    next_cursor: FeedCursor | RankedFeedCursor | None
+    next_cursor: FeedCursor | RankedFeedCursor | str | None
 
 
 class CategoryResponse(BaseModel):
@@ -245,6 +246,10 @@ def news_feed(
     body: FeedRequest,
     reader_id: Annotated[str, Depends(require_reader_id)],
 ):
+    if body.sort_by == "recommended":
+        return build_recommended_feed_response(
+            reader_id, category=body.category, subcategory=body.subcategory, cursor=body.cursor,
+        )
     return build_feed_response(body, reader_id)
 
 

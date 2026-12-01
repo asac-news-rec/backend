@@ -1,4 +1,4 @@
-from app.repository import fetch_liked_news, fetch_news, fetch_news_detail, set_like,save_news_impressions
+from app.repository import fetch_liked_news, fetch_news, fetch_news_by_ids, fetch_news_detail, set_like,save_news_impressions
 from datetime import datetime, timezone
 from uuid import uuid7
 import pytest
@@ -19,6 +19,19 @@ def test_fetch_news_filters_by_category_and_subcategory_in_newest_order(
 
     assert [article["article_id"] for article in articles] == ["stock-new", "stock-old"]
     assert not has_more
+
+
+def test_fetch_news_by_ids_reads_only_requested_articles_and_reader_likes(postgres_connection):
+    insert_articles(postgres_connection, [
+        (article_id, "기사", "경제", None, "2026-12-01T00:00:00Z")
+        for article_id in ("a", "b", "excluded")
+    ])
+    set_like(postgres_connection, "viewer", "b", True)
+    set_like(postgres_connection, "other-reader", "a", True)
+    rows = fetch_news_by_ids(postgres_connection, "viewer", ["b", "a", "missing"])
+    assert {row["article_id"]: row["is_liked"] for row in rows} == {"a": False, "b": True}
+    assert all("paragraphs" not in row for row in rows)
+    assert fetch_news_by_ids(postgres_connection, "viewer", []) == []
 
 
 def test_fetch_liked_news_counts_recent_likes_and_filters_articles(postgres_connection):
@@ -179,7 +192,10 @@ def test_save_news_impressions_stores_response_values(
                 reader_id,
                 article_id,
                 position,
-                served_at
+                served_at,
+                score,
+                model_version,
+                features_as_of
             FROM public.news_impressions
             WHERE request_id = %s
             ORDER BY position
@@ -204,6 +220,9 @@ def test_save_news_impressions_stores_response_values(
         assert row["served_at"] == datetime.fromisoformat(
             impression_response["served_at"]
         )
+        assert row["score"] is None
+        assert row["model_version"] is None
+        assert row["features_as_of"] is None
 # 3. 같은 impression_id를 다시 저장하면 중복 오류가 나는지 확인합니다.
 def test_save_news_impressions_rejects_duplicate_ids(
     postgres_connection,

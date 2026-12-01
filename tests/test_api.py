@@ -375,7 +375,8 @@ def test_ranked_feed_rejects_latest_cursor(reader_client):
     assert response.status_code == 422
 
 
-def test_recommended_feed_is_unavailable_until_connected(reader_client):
+def test_recommended_feed_is_unavailable_with_invalid_configuration(reader_client, monkeypatch):
+    monkeypatch.setenv("RECOMMEND_API_BASE_URL", "invalid-url")
     response = reader_client.post("/v1/news/feed", json={"sort_by": "recommended"})
     assert response.status_code == 503
 
