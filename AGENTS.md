@@ -54,11 +54,12 @@
   전체 데이터 흐름을 한 바퀴 돌리는 것이 목표입니다. 모델 성능보다 **전체
   데이터 흐름과 ML 워크플로를 설명할 수 있는 것**이 중요합니다.
 - **이 저장소(`asac-news-rec/backend`)**는 FastAPI 뉴스 API, PostgreSQL 데이터 접근,
-  기사·썸네일 생성과 적재, 백엔드 CI/CD를 관리합니다.
-- **[현재]** `app/`, `tests/`, `generate/`, `exports/`, 루트
+  기사·썸네일 생성과 적재, 뉴스 순위 집계 로직·작업 이미지, 백엔드 CI/CD를 관리합니다.
+- **[현재]** `app/`, `tests/`, `generate/`, `ranking/`, `exports/`, 루트
   `compose.yaml`이 있습니다. 이슈·PR 양식과 브랜치 이름 검사
   (`branch-name-policy.yml`), 백엔드 검사(`ci.yml`), Cloud Run 배포
-  (`cd.yml`)가 정의되어 있습니다.
+  (`cd.yml`), 순위 집계 이미지 검사(`ranking_ci.yml`)·업로드(`ranking_cd.yml`)가
+  정의되어 있습니다.
 - 저장소는 5개입니다:
 
 | 저장소 | 내용 |
@@ -70,7 +71,9 @@
 | `blueprint` | 전체 청사진(설계 문서) |
 
 - 백엔드는 뉴스 피드·카테고리 조회, 익명 독자 ID 발급, 좋아요, 기사 생성·적재와
-  백엔드 배포 워크플로를 담당합니다. 화면 소스는 `frontend`, Cloud SQL·IAM 등
+  뉴스 순위 집계 로직·작업 이미지, 백엔드 배포 워크플로를 담당합니다.
+  순위 집계를 실행하는 DAG·Pod 템플릿은 `data-ml-pipeline/dags`에서 관리합니다.
+  화면 소스는 `frontend`, Cloud SQL·IAM 등
   클라우드 리소스 정의는 `infra`에서 관리합니다. 화면 제공과 API 프록시를 맡는
   Nginx 이미지는 `frontend`에서 관리하며, 백엔드 CD는 기존 Cloud Run 서비스의
   `fastapi` 컨테이너 이미지만 갱신합니다.

@@ -74,12 +74,12 @@ jobs:
           {
             echo '## 뉴스 생성기 이미지'
             echo
-            echo '아래 주소를 data-ml-pipeline의 두 설정에 수동으로 반영하세요.'
+            echo '아래 전체 주소를 운영 Airflow Variable `generator_work_image`의 값으로 등록하세요.'
             echo
             printf '`%s`\n' "$GENERATOR_IMAGE"
             echo
-            echo '- `dags/generate_news.py`: `GENERATOR_IMAGE`'
-            echo '- `dags/pod_templates/news-generator.yaml`: 생성기 컨테이너의 `image`'
+            echo '- Variable 방식의 DAG가 운영에 반영된 뒤에는 이미지 주소만 바꾸기 위한 DAG·Pod YAML 수정이나 pipeline PR이 필요하지 않습니다.'
+            echo '- 최초 전환은 기존 이미지 주소로 Variable을 먼저 등록하고 Variable을 읽는 DAG를 운영에 반영하세요.'
             echo
-            echo '두 곳에 같은 주소를 넣고 pipeline 저장소의 PR을 통해 반영합니다.'
+            echo '설정 변경 후 새 태스크가 생성한 Pod의 이미지와 생성·DB 적재 결과를 확인하세요.'
           } >> "$GITHUB_STEP_SUMMARY"

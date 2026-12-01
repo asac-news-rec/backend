@@ -13,6 +13,11 @@ dependencies = [
 ]
 
 [dependency-groups]
+# 뉴스 순위 집계 작업 이미지 전용 의존성
+ranking = [
+    "psycopg[binary]==3.3.7",
+    "google-cloud-secret-manager>=2.32.0",
+]
 # OpenRouter 배치 이미지 전용 의존성
 openrouter = [
     "pydantic==2.14.2",

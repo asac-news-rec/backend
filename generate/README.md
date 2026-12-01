@@ -4,8 +4,10 @@
 (`generate/local_generate/`)은 `.gitignore`로 제외해 PC에만 보관합니다.
 GCP 생성기 이미지에는 아래 Dockerfile에 지정된 소스·CSV·의존성 파일을 사용합니다.
 생성기 CD는 이미지 빌드·검사·Artifact Registry 업로드까지 수행합니다.
-업로드 후 Actions Summary에 표시된 주소를 pipeline 저장소의 두 설정 파일에
-수동으로 반영합니다. 다른 저장소 체크아웃과 PR 자동 생성은 수행하지 않습니다.
+업로드 후 Actions Summary에 표시된 전체 주소를 운영 Airflow Variable
+`generator_work_image`의 값으로 등록합니다. Variable 방식의 DAG가 운영에 반영된 뒤에는
+이미지 주소만 바꾸기 위한 pipeline DAG·Pod YAML 수정이 필요하지 않습니다.
+다른 저장소 체크아웃·PR 자동 생성이나 운영 Airflow Variable 자동 변경은 수행하지 않습니다.
 
 [현재] Python 3.14와 uv를 사용합니다. 루트의 `pyproject.toml`과 `uv.lock`에 정의된 `openrouter` 의존성 그룹을 설치합니다.
 
@@ -95,15 +97,18 @@ UTC 날짜인 `ds`를 사용하면 한국 시간 자정~오전 9시에 전날 �
 이미지 주소는 `<AR_REGION>-docker.pkg.dev/<GCP_PROJECT>/<AR_REPOSITORY>/news-generator:<커밋SHA>`입니다. 업로드 성공 후 다음 순서로 수동 반영합니다.
 
 1. Actions → generator-cd → 해당 실행 → Summary의 `뉴스 생성기 이미지`에서 전체 주소를 복사합니다.
-2. `data-ml-pipeline/dags/generate_news.py`의 `GENERATOR_IMAGE`를 해당 주소로 변경합니다.
-3. `data-ml-pipeline/dags/pod_templates/news-generator.yaml`의 생성기 컨테이너 `image`에도 같은 주소를 넣습니다.
-4. pipeline 저장소의 이슈·브랜치·PR 절차로 반영합니다. 승인·머지 후 git-sync가 Airflow에 전달합니다.
+2. 운영 Airflow의 Variables에서 `generator_work_image` 값을 해당 전체 주소로 변경합니다. 운영 Airflow 환경의 `airflow variables set generator_work_image '<전체 이미지 주소>'` 명령도 사용할 수 있습니다.
+3. 이후 새 태스크가 생성한 Pod의 이미지와 생성·DB 적재 결과를 확인합니다. 실행 중인 Pod의 이미지는 바뀌지 않습니다.
+
+이미지 주소만 교체하는 경우 pipeline DAG·Pod YAML 수정과 그 주소 변경을 위한 PR은 필요하지 않습니다. 실제 생성기 소스 변경은 이 백엔드 저장소의 이슈·브랜치·PR 절차를 유지합니다. Pod YAML에는 이미지 주소를 넣지 않으며 DAG가 `{{ var.value.generator_work_image }}`로 읽습니다.
+
+최초 전환 때는 기존 이미지 주소로 `generator_work_image`를 먼저 등록하고 Variable을 읽는 DAG를 운영에 반영해야 합니다. 이 전환용 DAG 변경은 pipeline 저장소의 이슈·PR 대상입니다. Variable이 없으면 Pod 생성 전 렌더링이 실패합니다. `AIRFLOW_VAR_GENERATOR_WORK_IMAGE` 환경변수로 주입하고 있다면 해당 설정의 우선순위와 적용 절차도 확인합니다.
 
 생성기 CD는 pipeline 저장소에 접근하지 않으므로 `PIPELINE_REPO_TOKEN`을 사용하지 않습니다. 이미 등록된 GitHub Secret은 이 코드 변경에서 삭제하지 않습니다. 이미지 업로드 완료가 GKE 실행 완료를 뜻하지는 않으며, 실제 작업 실행은 Airflow에서 확인합니다.
 
 릴리스 공개 시 기존 Cloud Run CD와 생성기 이미지 업로드가 각각 실행됩니다. 생성기 이미지 업로드만 원하면 main에서 수동 workflow를 사용합니다. 이 workflow의 산출물은 업로드된 이미지이며, Airflow에서 실제 작업을 실행하려면 Pod 템플릿·Secret·저장소 설정을 준비해야 합니다. 모델 API 실제 호출은 Airflow 검증 단계에서 확인합니다.
 
-문제 발생 시 DAG의 이미지 주소를 이전에 검증한 커밋 태그로 되돌립니다. 업로드 시 이미지 보관 비용, CI 실행 시간 및 네트워크 사용이 발생합니다.
+문제 발생 시 DAG를 일시 중지하고 운영 Airflow의 `generator_work_image`를 이전에 검증한 이미지 주소로 되돌린 뒤 확인합니다. 업로드 시 이미지 보관 비용, CI 실행 시간 및 네트워크 사용이 발생합니다.
 
 OpenRouter 키도 `OPENROUTER_API_KEY_SECRET`에 지정한 Secret Manager 버전 경로를 직접 조회합니다. 경로가 있으면 로컬 환경변수 `OPENROUTER_API_KEY`보다 우선합니다. 제안 경로는 `projects/final-project-513508/secrets/openrouter-api-key/versions/latest`이며 실제 Secret 생성 여부와 이름은 인프라에서 확인해야 합니다. 실행 계정에는 이 Secret의 읽기 권한도 필요합니다.
 

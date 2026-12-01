@@ -257,7 +257,7 @@ def generate(
                 published_at = article_timestamp()
                 draft = generate_article(session, text_model, category, subcategory, published_at)
                 image_path = None
-                if (len(saved_article_ids) + 1) % 10 == 0:
+                if (len(saved_article_ids) + 1) % 2 == 0:
                     image_path = f"images/{article_id}.png"
                     save_thumbnail(session, image_model, draft.image_prompt, out / image_path)
                 article = {

@@ -1014,6 +1014,10 @@ openrouter = [
     { name = "python-dotenv" },
     { name = "requests" },
 ]
+ranking = [
+    { name = "google-cloud-secret-manager" },
+    { name = "psycopg", extra = ["binary"] },
+]
 test = [
     { name = "httpx2" },
     { name = "pytest" },
@@ -1053,6 +1057,10 @@ openrouter = [
     { name = "pydantic", specifier = "==2.14.2" },
     { name = "python-dotenv", specifier = "==1.2.4" },
     { name = "requests", specifier = ">=2.32,<3" },
+]
+ranking = [
+    { name = "google-cloud-secret-manager", specifier = ">=2.32.0" },
+    { name = "psycopg", extras = ["binary"], specifier = "==3.3.7" },
 ]
 test = [
     { name = "httpx2", specifier = ">=2.16,<3" },

@@ -1,6 +1,6 @@
 # 아키텍처 개요
 
-> Last Updated: 2026-11-23
+> Last Updated: 2026-11-25
 
 뉴스 추천 프로젝트 전체에서 백엔드가 맡는 부분과 요청·배포 흐름을 설명합니다.
 파일별 책임은 [에이전트 프로젝트 참조](agent-project-reference.md)를 참고합니다.
@@ -23,8 +23,19 @@ API 클라이언트 → 127.0.0.1:8000 → FastAPI → PostgreSQL
   피드 조회는 PostgreSQL에서 조건에 맞는 기사를 발행 시각과 기사 ID 역순으로 읽습니다.
 - 좋아요 상태와 변경 이력은 PostgreSQL에 기록합니다. 기사 응답의 `image_url`은
   기사 적재 시 저장한 값을 사용합니다.
-- 반환 로그 기록과 전송은 후속 배포 범위입니다. 관련 코드와 테스트는 로컬
-  `logging/`에 보관합니다.
+- `POST /v1/news/feed`는 반환 기사마다 `app/repository.py`의
+  `save_news_impressions()`로 PostgreSQL의 `public.news_impressions`에 기록합니다.
+  저장과 커밋이 성공한 뒤 피드를 반환하며, 로그 저장 중 DB 오류가 발생하면
+  HTTP 503을 반환합니다. `tests/test_api.py`에서 응답과 DB 기록의 일치 및
+  저장 실패 시 503 응답을 검증합니다.
+- 이 로그는 서버의 기사 반환 기록이며, 브라우저의 실제 화면 노출·클릭 기록과는
+  구분합니다. 로컬 `logging/`의 이전 파일 로그 코드는 현재 API에서 사용하지 않습니다.
+
+**[현재 코드 / 운영 검증 전]** 인기순·좋아요순·급상승순 집계 로직은 백엔드의
+`ranking/build_news_rankings.py`가 담당합니다. `data-ml-pipeline/dags`의 DAG가
+이 백엔드 작업 이미지를 Pod로 실행하며, 집계 결과는 `news_ranking_snapshots`와
+`news_rankings`에 저장합니다. 집계 로직·이미지·DB 테스트는 백엔드 소유이고,
+실행 DAG·Pod 템플릿은 pipeline 소유입니다. 실제 운영 반영은 별도 검증이 필요합니다.
 
 ## 로컬 실행 [현재]
 

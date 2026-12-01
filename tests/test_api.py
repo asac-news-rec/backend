@@ -154,6 +154,232 @@ def test_feed_rejects_invalid_body(reader_client):
     assert reader_client.post("/v1/news/feed").status_code == 422
 
 
+@pytest.fixture
+def ranked_feed_articles(postgres_connection):
+    snapshot_at = datetime(2026, 11, 30, 4, tzinfo=timezone.utc)
+    insert_articles(postgres_connection, [
+        (
+            f"ranked-{i}", f"순위 기사 {i}",
+            "스포츠" if i % 2 else "기술",
+            "축구" if i % 2 else "AI",
+            snapshot_at - timedelta(minutes=i),
+        )
+        for i in range(1, 61)
+    ])
+    article_orders = {
+        "popular": list(range(1, 61)),
+        "likes": list(range(60, 0, -1)),
+        "trending": list(range(2, 61, 2)) + list(range(1, 61, 2)),
+    }
+    with postgres_connection.cursor() as cur:
+        cur.execute(
+            "INSERT INTO public.news_ranking_snapshots(snapshot_at) VALUES (%s)",
+            (snapshot_at,),
+        )
+        for ranking_type, article_ids in article_orders.items():
+            cur.executemany(
+                """
+                INSERT INTO public.news_rankings (
+                    snapshot_at, ranking_type, article_id, rank_position, score
+                )
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                [
+                    (snapshot_at, ranking_type, f"ranked-{article_id}", rank, 500 - rank)
+                    for rank, article_id in enumerate(article_ids, start=1)
+                ],
+            )
+    return snapshot_at
+
+
+@pytest.mark.parametrize("sort_by, first_article", [
+    ("popular", "ranked-1"),
+    ("likes", "ranked-60"),
+    ("trending", "ranked-2"),
+])
+def test_ranked_feed_uses_selected_order_and_saves_returned_articles(
+    postgres_client, postgres_connection, ranked_feed_articles, sort_by, first_article,
+):
+    response = postgres_client.post("/v1/news/feed", json={"sort_by": sort_by})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["items"]) == 20
+    assert body["items"][0]["article_id"] == first_article
+    assert [item["position"] for item in body["items"]] == list(range(1, 21))
+    cursor = body["next_cursor"]
+    assert cursor["sort_by"] == sort_by
+    assert datetime.fromisoformat(cursor["snapshot_at"]) == ranked_feed_articles
+    assert cursor["rank_position"] == 20
+    assert cursor["returned_count"] == 20
+
+    with postgres_connection.cursor() as cur:
+        cur.execute(
+            """
+            SELECT impression_id, article_id, position
+            FROM public.news_impressions
+            WHERE request_id = %s
+            ORDER BY position
+            """,
+            (body["request_id"],),
+        )
+        rows = cur.fetchall()
+    assert len(rows) == 20
+    for row, item in zip(rows, body["items"], strict=True):
+        assert str(row["impression_id"]) == item["impression_id"]
+        assert row["article_id"] == item["article_id"]
+        assert row["position"] == item["position"]
+
+
+def test_ranked_feed_keeps_snapshot_after_new_ranking_is_saved(
+    postgres_client, postgres_connection, ranked_feed_articles,
+):
+    first = postgres_client.post("/v1/news/feed", json={"sort_by": "popular"})
+    assert first.status_code == 200
+    cursor = first.json()["next_cursor"]
+    newer_snapshot = ranked_feed_articles + timedelta(minutes=5)
+    with postgres_connection.cursor() as cur:
+        cur.execute(
+            "INSERT INTO public.news_ranking_snapshots(snapshot_at) VALUES (%s)",
+            (newer_snapshot,),
+        )
+        cur.execute(
+            """
+            INSERT INTO public.news_rankings (
+                snapshot_at, ranking_type, article_id, rank_position, score
+            )
+            VALUES (%s, 'popular', 'ranked-60', 1, 999)
+            """,
+            (newer_snapshot,),
+        )
+
+    second = postgres_client.post(
+        "/v1/news/feed", json={"sort_by": "popular", "cursor": cursor},
+    )
+    assert second.status_code == 200
+    body = second.json()
+    assert [item["article_id"] for item in body["items"]] == [
+        f"ranked-{i}" for i in range(21, 41)
+    ]
+    assert [item["position"] for item in body["items"]] == list(range(21, 41))
+    assert datetime.fromisoformat(body["next_cursor"]["snapshot_at"]) == ranked_feed_articles
+    assert body["next_cursor"]["rank_position"] == 40
+    assert body["next_cursor"]["returned_count"] == 40
+
+    last = postgres_client.post(
+        "/v1/news/feed", json={"sort_by": "popular", "cursor": body["next_cursor"]},
+    )
+    assert last.status_code == 200
+    assert [item["article_id"] for item in last.json()["items"]] == [
+        f"ranked-{i}" for i in range(41, 61)
+    ]
+    assert last.json()["next_cursor"] is None
+
+    refreshed = postgres_client.post("/v1/news/feed", json={"sort_by": "popular"})
+    assert refreshed.status_code == 200
+    assert [item["article_id"] for item in refreshed.json()["items"]] == ["ranked-60"]
+    assert refreshed.json()["next_cursor"] is None
+
+
+def test_ranked_feed_cursor_uses_stored_rank_with_category_filter(
+    postgres_client, ranked_feed_articles,
+):
+    filters = {"sort_by": "popular", "category": "스포츠", "subcategory": "축구"}
+    first = postgres_client.post("/v1/news/feed", json=filters)
+    assert first.status_code == 200
+    cursor = first.json()["next_cursor"]
+    assert cursor["rank_position"] == 39
+    assert cursor["returned_count"] == 20
+    assert cursor["category"] == "스포츠"
+    assert cursor["subcategory"] == "축구"
+
+    second = postgres_client.post("/v1/news/feed", json={**filters, "cursor": cursor})
+    assert second.status_code == 200
+    body = second.json()
+    assert [item["article_id"] for item in body["items"]] == [
+        f"ranked-{i}" for i in range(41, 60, 2)
+    ]
+    assert [item["position"] for item in body["items"]] == list(range(21, 31))
+    assert body["next_cursor"] is None
+
+
+def test_ranked_feed_returns_empty_latest_snapshot_without_old_results(
+    postgres_client, postgres_connection, ranked_feed_articles,
+):
+    postgres_connection.execute(
+        "INSERT INTO public.news_ranking_snapshots(snapshot_at) VALUES (%s)",
+        (ranked_feed_articles + timedelta(minutes=5),),
+    )
+
+    response = postgres_client.post("/v1/news/feed", json={"sort_by": "trending"})
+
+    assert response.status_code == 200
+    assert response.json()["items"] == []
+    assert response.json()["next_cursor"] is None
+
+
+def test_ranked_feed_returns_503_before_any_snapshot_is_ready(postgres_client):
+    response = postgres_client.post("/v1/news/feed", json={"sort_by": "popular"})
+    assert response.status_code == 503
+
+
+def test_ranked_feed_returns_410_for_deleted_snapshot(
+    postgres_client, postgres_connection, ranked_feed_articles,
+):
+    first = postgres_client.post("/v1/news/feed", json={"sort_by": "popular"})
+    assert first.status_code == 200
+    cursor = first.json()["next_cursor"]
+    postgres_connection.execute(
+        "DELETE FROM public.news_ranking_snapshots WHERE snapshot_at = %s",
+        (ranked_feed_articles,),
+    )
+
+    response = postgres_client.post(
+        "/v1/news/feed", json={"sort_by": "popular", "cursor": cursor},
+    )
+    assert response.status_code == 410
+    assert "items" not in response.json()
+
+
+@pytest.mark.parametrize("changes", [
+    {"sort_by": "latest"},
+    {"sort_by": "likes"},
+    {"category": "스포츠"},
+    {"subcategory": "축구"},
+])
+def test_feed_rejects_ranked_cursor_with_different_conditions(reader_client, changes):
+    cursor = {
+        "sort_by": "popular",
+        "snapshot_at": "2026-11-30T13:00:00+09:00",
+        "rank_position": 20,
+        "returned_count": 20,
+    }
+    response = reader_client.post(
+        "/v1/news/feed", json={"sort_by": "popular", "cursor": cursor, **changes},
+    )
+    assert response.status_code == 422
+
+
+def test_ranked_feed_rejects_latest_cursor(reader_client):
+    response = reader_client.post(
+        "/v1/news/feed",
+        json={
+            "sort_by": "popular",
+            "cursor": {
+                "published_at": "2026-11-30T13:00:00+09:00",
+                "article_id": "ranked-20",
+                "returned_count": 20,
+            },
+        },
+    )
+    assert response.status_code == 422
+
+
+def test_recommended_feed_is_unavailable_until_connected(reader_client):
+    response = reader_client.post("/v1/news/feed", json={"sort_by": "recommended"})
+    assert response.status_code == 503
+
+
 # ---------- 좋아요 ----------
 
 def test_like_sets_like(reader_client, fake_db):
