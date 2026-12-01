@@ -56,6 +56,28 @@ def fetch_news(
     return rows[:20], len(rows) > 20
 
 
+def fetch_news_by_ids(conn, reader_id: str, article_ids: list[str]) -> list[dict]:
+    """지정한 기사들의 피드 정보와 독자별 좋아요 상태를 한 번에 조회합니다."""
+    if not article_ids:
+        return []
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT
+                a.id AS article_id, a.title, a.subtitle, a.summary, a.tags,
+                a.category, a.subcategory, a.published_at, a.author, a.publisher,
+                a.language, a.is_synthetic, a.url, a.image_url, a.image_caption,
+                (l.reader_id IS NOT NULL) AS is_liked
+            FROM public.news_articles AS a
+            LEFT JOIN public.article_likes AS l
+                ON l.article_id = a.id AND l.reader_id = %s
+            WHERE a.id = ANY(%s::text[])
+            """,
+            (reader_id, article_ids),
+        )
+        return cur.fetchall()
+
+
 def fetch_liked_news(
     conn,
     reader_id: str,
@@ -255,9 +277,9 @@ def save_news_impressions(
          item['article_id'],
          item['position'],
          response['served_at'],
-         None,
-         None,
-         None
+         item.get('score'),
+         item.get('model_version'),
+         item.get('features_as_of')
          )
          for item in response['items']
     ]

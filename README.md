@@ -6,7 +6,7 @@ ASAC 뉴스 추천 시스템의 FastAPI 서버입니다. 뉴스 피드와 카테
 
 | 위치 | 역할 |
 | --- | --- |
-| [`app/`](app/) | FastAPI 라우트, PostgreSQL 연결·쿼리 |
+| [`app/`](app/) | FastAPI 라우트, PostgreSQL 연결·쿼리, 추천 API 연동(`recommendation.py`) |
 | [`compose.yaml`](compose.yaml) | 로컬 PostgreSQL 18·FastAPI 실행 구성 |
 | [`Dockerfile`](Dockerfile) | FastAPI 이미지 빌드 |
 | [`tests/`](tests/) · [`pytest.ini`](pytest.ini) | API 테스트와 PostgreSQL 조회 통합 테스트 |
@@ -150,7 +150,7 @@ HTTP 503과 `뉴스 전송내역 저장에 실패하였습니다.`를 반환합�
 | `popular` | 집계된 최근 24시간의 기사별 조회 고객 수 순위 |
 | `likes` | 집계된 최근 24시간에 등록되어 유지 중인 좋아요 수 순위 |
 | `trending` | 집계된 최근 5분의 기사별 조회 횟수 순위 |
-| `recommended` | 추론 서버 연결 전이므로 현재 HTTP 503 반환 |
+| `recommended` | 추천 서버의 `POST /v1/recommend` 결과 순서 |
 
 다음 페이지가 있으면 응답의 `next_cursor`를 다음 요청의 `cursor`에 그대로 넣습니다.
 최신순 커서는 기존의 `published_at`, `article_id`, `returned_count`를 유지합니다.
@@ -161,6 +161,8 @@ HTTP 503과 `뉴스 전송내역 저장에 실패하였습니다.`를 반환합�
 조건을 바꿀 때는 `cursor`를 빼고 새 목록을 시작합니다. 조건이 다른 순위 커서는
 HTTP 422로 거절합니다. `next_cursor`가 `null`이면 마지막 페이지입니다.
 페이지당 최대 20건을 반환하며, `position`은 이전 페이지의 마지막 순번부터 이어집니다.
+추천순은 추천 서버가 반환한 문자열 커서를 그대로 사용합니다. 프론트에서 커서를
+해석·조립하지 않으며 다음 요청에도 `sort_by=recommended`와 같은 분류 조건을 보냅니다.
 
 **[현재 코드]** 순위 조회는 `public.news_ranking_snapshots`에서 집계 버전을 선택하고
 `public.news_rankings`의 해당 종류·버전에 저장된 결과를 읽습니다. API 요청마다
@@ -179,6 +181,58 @@ API 롤백 시 이전 백엔드 이미지로 되돌리고 프론트는 `latest`�
 
 이 API 변경을 배포할 때는 프론트 API 클라이언트도 `cursor`와 `next_cursor`를 사용하고,
 피드나 좋아요를 호출하기 전에 익명 독자 쿠키를 발급받아야 합니다.
+
+### 추천 API 연동
+
+[현재 코드 / 운영 연결 검증 필요] `news_feed()`는 `recommended` 요청을
+[`app/recommendation.py`](app/recommendation.py)의 `build_recommended_feed_response()`로
+분기합니다. 나머지 정렬은 기존 `build_feed_response()`로 조회합니다.
+추천 서버에는 쿠키에서 확인한 `reader_id`, 분류 조건, `size=20`, WAS의 `request_id`와
+다음 페이지용 문자열 `cursor`를 전달합니다. 첫 조회에서는 cursor를 생략합니다.
+후보 선정·점수 계산·정렬·페이지 처리는 추천 서버가 담당합니다.
+
+추천 서버 기본 주소는 코드에 `http://10.10.0.220:8080`으로 지정되어 있습니다.
+현재 주소를 사용할 때는 Cloud Run에 별도 환경변수를 등록하지 않아도 됩니다.
+주소나 제한 시간을 바꿀 때만 다음 환경변수로 덮어씁니다. 로컬 예시는 `.env.example`에
+있으며 Compose는 루트 `.env`의 값을 API 컨테이너로 전달합니다.
+
+| 환경변수 | 값 |
+| --- | --- |
+| `RECOMMEND_API_BASE_URL` | 선택. 생략·빈 값이면 `http://10.10.0.220:8080` 사용 |
+| `RECOMMEND_API_TIMEOUT_SECONDS` | 양의 유한한 초 단위 숫자, 기본 `5` |
+
+주소는 `/v1/recommend`를 제외한 기본 주소입니다. 제한 시간은 HTTP 연결과 응답 읽기에
+각각 적용하며 전체 요청의 단일 마감 시간을 뜻하지는 않습니다. 덮어쓴 주소나 제한 시간이
+올바르지 않으면 추천순 요청만 503으로 실패합니다. 다른 정렬에는 이 설정이 필요하지 않습니다.
+실제 Cloud Run에서 내부 추천 서버로 연결되는지 배포 후 확인해야 합니다.
+
+추천 HTTP 응답을 받은 뒤 기사 ID 목록으로 기사·좋아요 상태를 DB에서 한 번에 조회하고
+추천 순서와 누적 `position`을 유지해 응답합니다. 기사마다 새 `impression_id`를 발급하며,
+HTTP 요청에 보낸 `request_id`와 같은 값으로 반환 기록을 저장합니다. `score`·`model_version`은
+`news_impressions`에 기록하고 기존 프론트 기사 응답에는 추가하지 않습니다.
+추천 서버가 제공하지 않는 `features_as_of`는 NULL로 저장합니다. 나머지 정렬의 점수·모델
+버전·피처 기준 시각은 기존처럼 NULL입니다. 조회와 반환 기록 저장은 같은 DB 연결에서
+처리하며 커밋이 성공한 뒤 피드를 반환합니다. 빈 추천 결과는 빈 목록과 null 커서를 반환합니다.
+
+| 상황 | WAS 응답·프론트 처리 |
+| --- | --- |
+| 추천 서버가 `400`, `field=body.cursor` 반환 | 410. 기존 목록을 비우고 cursor 없이 다시 조회 |
+| 정렬에 맞지 않는 커서 타입·빈 추천 커서 | 422. 정렬을 바꾸면 cursor를 생략 |
+| 연결 실패·시간 초과·추천 서버 장애 | 503. 추천 요청 실패로 처리 |
+| 20건 초과·중복 기사·잘못된 순번 등 응답 계약 위반 | 503. 결과를 임의로 잘라 커서를 진행하지 않음 |
+| 추천 기사 중 DB에 없는 기사 존재 | 503. 반환 기록 없이 페이지 전체 실패 |
+| 기사 조회·반환 기록 저장·커밋 실패 | 503 |
+
+WAS가 커서를 해석하거나 추천 목록을 캐시하지 않습니다. 실패할 때 최신순으로 자동
+전환하거나 첫 페이지를 자동으로 이어 붙이지 않습니다. 추천 서버의 목록 보관 기간이
+지났거나 독자·분류 조건이 달라져 410을 받으면 새 목록을 시작해야 합니다.
+
+검증은 `tests/test_recommendation.py`에서 HTTP 요청을 대체해 수행합니다.
+20건 다음 21번째부터 이어지는 페이지, 순서·커서 보존, 오류와 응답 계약을 검사하며,
+`POSTGRES_TEST_DSN`이 있으면 실제 PostgreSQL에서 좋아요·점수·모델 버전 저장과
+실패 시 롤백도 확인합니다. 이 검사는 운영 추천 API·운영 DB를 호출하지 않습니다.
+롤백은 이전 FastAPI 이미지로 되돌립니다. 새 테이블·패키지·클라우드 리소스는 추가하지
+않으며 추천순 피드 요청마다 추천 서버 호출 1회와 DB 조회·반환 기록 저장이 발생합니다.
 
 로컬 PostgreSQL 데이터는 `asac-news-backend-postgres-data` 볼륨에 저장됩니다. 서비스만 멈출 때는 `docker compose stop`을 사용합니다. `docker compose down -v`는 DB 볼륨도 삭제합니다. 초기 DB 계정과 비밀번호는 빈 볼륨을 처음 시작할 때 적용됩니다.
 
@@ -264,6 +318,9 @@ Cloud SQL 연결, 환경변수와 Secret 참조 등 기존 설정은 유지합�
 
 실행 계정, Cloud SQL 연결과 `PGHOST`·`PGPORT`·`PGDATABASE`·`PGUSER`·`PGPASSWORD`,
 `DB_POOL_MAX_SIZE`, `READER_COOKIE_SECRET` 설정은 기존 Cloud Run 서비스에 유지합니다.
+추천 서버의 코드 기본 주소를 사용하면 추가 설정 없이 배포할 수 있습니다. 기본값을
+바꿀 때만 `RECOMMEND_API_BASE_URL`·`RECOMMEND_API_TIMEOUT_SECONDS`를 FastAPI 실행
+환경변수로 등록합니다.
 DB 비밀번호는 Secret Manager의 `news-db-password`, 독자 쿠키 서명 키는
 `news-reader-cookie-secret` 버전 `1`을 참조하는 기존 설정을 사용합니다.
 이번 CD는 이미지 갱신만 하므로 GitHub Variables의 DB·실행 계정·풀 크기를 바꾸는 것만으로

@@ -41,6 +41,8 @@ services:
       DB_POOL_MAX_SIZE: "${DB_POOL_MAX_SIZE:-4}"
       READER_COOKIE_SECRET: "${READER_COOKIE_SECRET:-}"
       READER_COOKIE_SECURE: "${READER_COOKIE_SECURE:-false}"
+      RECOMMEND_API_BASE_URL: "${RECOMMEND_API_BASE_URL:-}"
+      RECOMMEND_API_TIMEOUT_SECONDS: "${RECOMMEND_API_TIMEOUT_SECONDS:-5}"
     # volumes:
     #   - news-log-spool:/var/spool/news-logs
     # depends_on : 서비스 간 시작 순서와 시작 조건을 지정하는 설정

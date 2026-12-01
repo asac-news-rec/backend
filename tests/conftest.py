@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from psycopg.rows import dict_row
 
-from app import main
+from app import main, recommendation
 from generate.load_postgres import ensure_schema
 from tests.helpers import insert_articles
 
@@ -75,7 +75,7 @@ class FakeConnection:
 
 @pytest.fixture
 def fake_db(monkeypatch):
-    """app.main.connect()가 FakeConnection을 돌려주도록 바꾼다."""
+    """일반 피드와 추천 피드의 DB 연결을 FakeConnection으로 바꾼다."""
 
     state = {"conn": FakeConnection(), "connect_error": None}
 
@@ -85,6 +85,7 @@ def fake_db(monkeypatch):
         return state["conn"]
 
     monkeypatch.setattr(main, "connect", fake_connect)
+    monkeypatch.setattr(recommendation, "connect", fake_connect)
 
     class Controller:
         def set(self, results=None, error=None):
@@ -190,6 +191,7 @@ def postgres_client(postgres_connection, monkeypatch, reader_cookie_settings):
     # API가 아직 커밋하지 않은 테스트 기사를 읽도록 fixture의 연결을 넘긴다.
     # 연결과 트랜잭션의 종료는 postgres_connection이 맡는다.
     monkeypatch.setattr(main, "connect", lambda: nullcontext(postgres_connection))
+    monkeypatch.setattr(recommendation, "connect", lambda: nullcontext(postgres_connection))
     with TestClient(main.app, base_url=reader_cookie_settings) as test_client:
         response = test_client.post("/user/anonymous")
         assert response.status_code == 200

@@ -1,6 +1,6 @@
 # 에이전트 프로젝트 참조
 
-> Last Updated: 2026-11-25
+> Last Updated: 2026-12-01
 
 백엔드 저장소의 구조, 파일별 책임과 팀 소유권을 설명합니다.
 상태 표기(**[현재]** / **[계획]** / **[미정]**)는 [AGENTS.md](../../AGENTS.md)를 따릅니다.
@@ -10,6 +10,7 @@
 | 경로 | 역할 |
 | --- | --- |
 | `app/main.py` | FastAPI 라우트와 요청·응답 처리 |
+| `app/recommendation.py` | 추천 서버 호출·응답 검증, 추천 순서대로 기사 정보 결합·반환 기록 저장 |
 | `app/config.py`, `app/db.py` | DB 환경변수와 PostgreSQL 연결 |
 | `app/repository.py` | 피드·카테고리 조회, 좋아요·변경 이력 처리, `news_impressions` 반환 로그 저장 |
 | `logging/` (Git 추적 제외) | 이전 파일 로그 코드와 테스트의 로컬 보관 위치. 현재 API에서 사용하지 않음 |
@@ -52,6 +53,11 @@
   신규 서비스 구성이나 해당 설정 변경은 인프라 담당자와 별도로 진행합니다.
 - 기사·이미지 생성과 기사 적재는 `generate/`에서 진행합니다. API는 PostgreSQL에 저장된
   기사와 `image_url`을 조회합니다.
+- 추천순은 `app/recommendation.py`가 `POST /v1/recommend`를 호출하고, 받은 문자열
+  커서·position을 유지합니다. 후보·정렬·페이지 처리는 추천 서버가 담당합니다.
+  기본 주소는 `http://10.10.0.220:8080`이며 별도 설정 없이 사용합니다. 주소·제한 시간을
+  바꿀 때만 `RECOMMEND_API_BASE_URL`·`RECOMMEND_API_TIMEOUT_SECONDS`로 덮어씁니다.
+  운영 Cloud Run에서의 실제 연결은 별도 검증이 필요합니다.
 - 뉴스 순위 집계는 `ranking/`의 Python 코드와 전용 이미지에서 처리합니다.
   `ranking_ci.yml`은 PR·`main`에서 이미지·임시 PostgreSQL을 검사합니다.
   `ranking_cd.yml`은 릴리스·`main` 수동 실행에서 CI 성공을 확인하고 이미지를 빌드·검사·

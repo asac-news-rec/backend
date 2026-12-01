@@ -24,7 +24,7 @@ docker run --rm news-generator:local --help
 
 `generate/Dockerfile.dockerignore`는 이 Dockerfile 전용 빌드 제외 설정입니다. 이미지에는 생성기 Python 파일 3개와 CSV 2개를 복사합니다.
 
-사용할 모델 ID는 기사 생성용 `google/gemini-2.5-flash`, 썸네일용 `black-forest-labs/flux.2-klein-4b`입니다. Gemini는 `POST /api/v1/chat/completions`에 JSON Schema를 전달합니다. FLUX는 `POST /api/v1/images`로 16:9 PNG 한 장을 요청하고 `data[0].b64_json`을 디코딩한 뒤 640×360 PNG로 저장합니다.
+모델 ID는 실행 인자 `--text-model`, `--image-model`로 지정합니다. 기사 모델은 `POST /api/v1/chat/completions`의 JSON Schema 구조화 출력을, 이미지 모델은 현재 사용하는 `POST /api/v1/images`의 요청·응답 형식을 지원해야 합니다. 기존 모델 설정은 기사 생성용 `google/gemini-2.5-flash`, 썸네일용 `black-forest-labs/flux.2-klein-4b`입니다. 이미지 API로 16:9 PNG 한 장을 요청하고 `data[0].b64_json`을 디코딩한 뒤 640×360 PNG로 저장합니다.
 
 기사 생성 프롬프트는 지정 대분류·중분류에 맞는 주제와 본문에 등장하는 구체적인
 키워드 태그 3~8개를 요청합니다. 분류·발행일·생성 지시는 하나의 문자열로 연결해
@@ -42,8 +42,41 @@ docker run --rm \
   news-generator:local \
   --text-model "$OPENROUTER_TEXT_MODEL" \
   --image-model "$OPENROUTER_IMAGE_MODEL" \
+  --temperature 1.2 \
   --count 1 --output-root /output
 ```
+
+`--temperature`는 기사 생성 요청에만 적용하며 기본값은 `1.2`입니다. 0~2 범위의
+유한한 숫자만 허용합니다. 값이 커지면 표현의 다양성이 높아질 수 있지만 제목·이름의
+중복 방지를 보장하지는 않습니다. 이미지 API에는 이 값을 전달하지 않습니다.
+
+### Airflow에서 모델·temperature 변경
+
+[현재 코드 / 운영 반영 필요] pipeline의 `dags/generate_news.py`가 다음 Variables를
+실행 인자로 전달합니다. 값은 Airflow UI의 Variables 또는 운영 Airflow CLI로 등록합니다.
+
+| Variable | 전달 인자 | 초기 설정 예시 |
+| --- | --- | --- |
+| `generator_text_model` | `--text-model` | `google/gemini-2.5-flash` |
+| `generator_image_model` | `--image-model` | `black-forest-labs/flux.2-klein-4b` |
+| `generator_temperature` | `--temperature` | `1.2` |
+
+최초에는 이 변경을 포함한 생성기 이미지를 빌드·업로드하고 `generator_work_image`를
+해당 주소로 교체합니다. 위 세 Variable도 등록한 뒤 새 인자를 전달하는 DAG를
+배포합니다. 이전 이미지는 `--temperature`를 지원하지 않으므로 새 DAG보다 먼저
+이미지를 반영해야 합니다. Variable이 없으면 Pod 생성 전 템플릿 렌더링이 실패합니다.
+
+이후 모델·temperature만 변경할 때는 Variable 값만 수정하면 됩니다. 다음에 실행되는
+작업에 적용되며 이미지 빌드·DAG 재배포는 필요하지 않습니다. 이미 실행 중인 Pod와
+저장된 기사는 바뀌지 않습니다. 같은 DagRun을 재시도하면 기존 기사를 재사용할 수
+있으므로 결과를 비교할 때는 새 DagRun을 실행합니다.
+
+설정 실험을 되돌릴 때는 이전 모델·temperature 값으로 복원합니다. `--temperature`
+지원 전 이미지로 롤백할 때는 DAG도 먼저 이전 버전으로 되돌려야 합니다.
+새 클라우드 리소스는 만들지 않으며 모델 변경에 따라 API 사용료가 달라질 수 있습니다.
+검증은 `uv run --no-sync python -m pytest tests/test_generator_settings.py`로 수행합니다.
+CLI에서 실제 HTTP 요청 payload·JSONL 저장까지 외부 API 없이 확인하고 잘못된
+temperature가 API 호출 전에 거부되는지 검사합니다.
 
 실제 생성은 OpenRouter 사용료가 발생합니다. 키는 실행 환경에서 주입합니다. 호출 형식은 [이미지 생성 공식 문서](https://openrouter.ai/docs/guides/overview/multimodal/image-generation)와 [구조화 출력 공식 문서](https://openrouter.ai/docs/guides/features/structured-outputs)를 기준으로 합니다.
 

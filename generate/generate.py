@@ -26,6 +26,7 @@ from .load_postgres import article_row, resolve_image_url, upsert_articles, vali
 
 ROOT = Path(__file__).resolve().parent
 OPENROUTER_URL = "https://openrouter.ai/api/v1"
+DEFAULT_TEMPERATURE = 1.2
 
 
 def load_taxonomy(path):
@@ -118,9 +119,10 @@ def openrouter_post(session, endpoint, payload):
     return result
 
 
-def generate_article(session, model, category, subcategory, published_at):
+def generate_article(session, model, category, subcategory, published_at, *, temperature):
     response = openrouter_post(session, "chat/completions", {
         "model": model,
+        "temperature": temperature,
         "provider": {"require_parameters": True},
         "response_format": {
             "type": "json_schema",
@@ -214,6 +216,7 @@ def upload_thumbnail(path, output_root, bucket_name):
 def generate(
     session, *, text_model, image_model, count, output_root,
     selected_date=None, run_id=None, image_base_url=None, thumbnail_bucket=None,
+    temperature=DEFAULT_TEMPERATURE,
 ):
     taxonomy = load_taxonomy(ROOT / "news_category.csv")
     publishers = load_publishers(ROOT / "publisher.csv")
@@ -255,7 +258,10 @@ def generate(
                 article_id = "news-" + uuid.uuid7().hex
                 category, subcategory = random.choice(categories)
                 published_at = article_timestamp()
-                draft = generate_article(session, text_model, category, subcategory, published_at)
+                draft = generate_article(
+                    session, text_model, category, subcategory, published_at,
+                    temperature=temperature,
+                )
                 image_path = None
                 if (len(saved_article_ids) + 1) % 2 == 0:
                     image_path = f"images/{article_id}.png"
@@ -319,6 +325,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--text-model", required=True, help="JSON Schema를 지원하는 OpenRouter 모델 ID")
     parser.add_argument("--image-model", required=True, help="OpenRouter Images API 모델 ID")
+    parser.add_argument("--temperature", type=float, default=DEFAULT_TEMPERATURE,
+                        help="기사 생성 temperature (0~2, 기본 1.2)")
     parser.add_argument("--count", type=int, default=1)
     parser.add_argument("--thumbnail-bucket", default=os.getenv("THUMBNAIL_BUCKET"),
                         help="썸네일 PNG를 업로드할 GCS 버킷. JSONL은 출력 폴더에 보관")
@@ -331,6 +339,8 @@ def main():
     args = parser.parse_args()
     if args.count < 1:
         parser.error("--count는 1 이상이어야 합니다.")
+    if not 0 <= args.temperature <= 2:
+        parser.error("--temperature는 0 이상 2 이하의 유한한 숫자여야 합니다.")
     if args.write_db:
         if not (args.date and args.run_id and args.image_base_url):
             parser.error("--write-db에는 --date, --run-id, 이미지 서비스 URL이 필요합니다.")
@@ -350,6 +360,7 @@ def main():
         with requests.Session() as session:
             session.headers["Authorization"] = f"Bearer {api_key}"
             path = generate(session, text_model=args.text_model, image_model=args.image_model,
+                            temperature=args.temperature,
                             count=args.count, output_root=args.output_root,
                             selected_date=args.date, run_id=args.run_id,
                             image_base_url=image_base_url, thumbnail_bucket=args.thumbnail_bucket)
