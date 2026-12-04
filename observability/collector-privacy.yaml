@@ -1,0 +1,11 @@
+# Collector 기본 설정과 병합할 processor 조각입니다.
+# traces pipeline에서 batch/exporter보다 앞에 transform/request_privacy를 추가합니다.
+# nginx-otel은 기본 http.target을 별도 사용자 속성으로 덮어써도 원문을 유지하므로,
+# Collector에서 허용한 속성만 남긴 뒤 Cloud Trace로 내보냅니다.
+processors:
+  transform/request_privacy:
+    error_mode: propagate
+    trace_statements:
+      - context: span
+        statements:
+          - keep_keys(attributes, ["http.method", "http.route", "http.status_code", "http.request_content_length", "http.response_content_length", "request.id", "url.path"]) where resource.attributes["service.name"] == "news-feed-nginx"

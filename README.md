@@ -88,6 +88,167 @@ uv run --no-sync python -m uvicorn app.main:app --reload
 
 직접 실행한 FastAPI의 상태 확인 주소는 <http://127.0.0.1:8000/health>입니다.
 
+### JSON stdout 운영 로그와 구간 추적
+
+**[현재·코드]** `app/observability.py`가 운영 이벤트를 JSON 한 줄로 stdout에 출력합니다.
+Kafka·Pub/Sub·별도 Consumer 없이 실행하며 기본 진입점은 기존 `app.main:app`입니다.
+Cloud Run은 stdout을 Cloud Logging으로 수집합니다. GCS 저장은 인프라에서 Log Router
+싱크·대상 버킷 권한을 별도로 설정해야 하며 이 변경은 클라우드 설정을 적용하지 않습니다.
+기존 `app/log_consumer.py`와 해당 테스트, `confluent-kafka` 의존성을 제거했습니다.
+
+```bash
+uv sync --locked --group test --no-install-project
+uv run --no-sync python -m uvicorn app.main:app --reload
+```
+
+레코드에는 `schema_version=1`, 중복 식별용 `event_id`, `event`, `service`,
+`source`, `destination`, `request_id`, UTC ISO 8601 `event_at`·`logged_at`,
+`trace_id`·`span_id`가 있습니다. `time=event_at`으로 관측 시각을 전달하고,
+소요 시간은 `perf_counter()`로 따로 측정합니다.
+프로젝트 ID는 앱 시작의 `configure_tracing()`에서 `GOOGLE_CLOUD_PROJECT` → `GCP_PROJECT` 순서로
+읽습니다. 둘 다 없고 `K_SERVICE`가 있으면 메타데이터 서버에서 `Metadata-Flavor: Google`과
+0.5초 타임아웃으로 한 번 조회합니다. 실패한 None도 캐시하므로 요청 처리 중에는 재조회하지 않습니다.
+SDK를 종료한 뒤 앱 라이프사이클을 새로 시작하면 캐시도 초기화합니다.
+프로젝트 ID가 있으면 `logging.googleapis.com/trace`·`spanId`·`trace_sampled`로 요청 로그와 연결하고,
+조회에 실패해도 API와 JSON 로그는 정상 동작합니다.
+stdout 기록 실패는 일반적인 출력 실패 알림만 stderr에 남기며 업무 응답을 바꾸지 않습니다.
+강제 종료·출력 오류·라우팅 오류까지 무손실을 보장하는 감사 원장은 아닙니다.
+
+| 사건 | 관측 기준 |
+| --- | --- |
+| `request.received` | WAS의 ASGI 미들웨어 진입 시각·메서드·경로 |
+| `request.validated` | 인증·입력 검증을 통과해 API 함수에 진입한 시각과 허용된 입력 요약 |
+| `response.ready` | 응답 헤더가 준비된 시각·상태 코드·입출력 요약·경과 시간 |
+| `response.completed` | 마지막 body를 ASGI 서버에 넘기는 `send()`가 반환한 시각·바이트 수·경과 시간 |
+| `request.failed` | 처리·전송 중 예외 종류, 당시 응답 상태·완료 여부. 처리되지 않은 500도 기록 |
+| `db.request.started` / `inference.request.started` | 외부 호출 직전. `call_id`·`operation`으로 개별 호출 구분 |
+| `db.response.received` / `inference.response.received` | 호출 코드가 반환한 시각·소요 시간. HTTP는 상태 코드도 기록 |
+| `db.call.failed` / `inference.call.failed` | 실패 시각·소요 시간·예외 클래스명 |
+
+`response.completed`와 `request.failed`에는 요청 단위 합계인 `timing`도 들어갑니다.
+호출마다 공유 요청 상태에 Lock으로 누적하므로 동기 엔드포인트의 스레드풀 실행에서도 합계를 유지합니다.
+
+| 필드 | 의미 |
+| --- | --- |
+| `total_ms` | 기존 `duration_ms`를 소수 1자리로 반올림한 전체 시간. 기존 필드의 정밀도는 유지 |
+| `db_ms`, `db_calls` | DB 연결 확보·조회·저장·커밋/롤백 호출의 소요 시간 합과 건수 |
+| `db_pool_wait_ms` | `acquire_connection` 합계. `db_ms`에 포함되며 신규 연결·확인 시간도 포함 |
+| `inference_ms`, `inference_calls` | 추론 HTTP 호출 소요 시간 합과 건수 |
+| `other_ms` | 전체 시간에서 DB·추론 합을 뺀 나머지. 중첩 호출로 음수가 되면 null |
+| `failed_calls` | 외부 호출 블록에서 예외가 발생해 `*.call.failed`가 기록된 건수 |
+
+새 `timing`의 시간 값은 소수 1자리이며 호출이 없어도 DB·추론·연결 확보·실패 값은 항상 0입니다.
+전체 시간과 나머지 시간은 외부 호출이 없어도 실측값입니다. 다른 destination은 요청 상태에 자동
+추가하고 `<destination>_ms`, `<destination>_calls`로 출력합니다. 호출 시간 합계는 병렬 실행 시
+전체 시간보다 클 수 있으므로 CPU 사용 시간이나 서로 겹치지 않는 처리 시간으로 해석하지 않습니다.
+HTTP 오류 응답 수신은 기존 `*.response.received`와 HTTP 상태로 구분하며 위 예외 건수와 다를 수 있습니다.
+
+종료·실패 로그의 `instance`에는 `revision`(K_REVISION, 없으면 local), `started_at`(모듈 초기화 UTC 시각),
+`uptime_s`, Lock으로 증가시키는 프로세스별 `request_seq`, `cold_start=(request_seq == 1)`이 있습니다.
+이 값은 첫 HTTP 요청 표시입니다. health probe가 먼저 오거나 여러 worker를 쓰는 경우를 포함하며,
+Cloud Run 컨테이너 기동 대기 시간이 실제로 발생했다는 증명은 플랫폼 지표·시스템 로그와 대조합니다.
+
+`LOG_CALL_START_EVENTS=false`를 설정하면 `*.request.started`만 생략하고 종료·실패 이벤트의
+`started_at`, `duration_ms`, 요청 단위 `timing`은 유지합니다. 기본값 true는 기존 이벤트 순서를 유지합니다.
+
+401·422 등으로 API 함수가 실행되지 않으면 검증된 입력 이벤트는 없고 수신·응답 사건만
+있습니다. 처리되지 않은 예외가 응답 헤더 전에 발생하면 `request.failed`가 종료 기록이며,
+바깥 FastAPI 오류 처리기가 생성하는 500 body를 `response.completed`로 오인하지 않습니다.
+스트리밍 응답은 모으거나 파싱하지 않습니다. 응답 완료는 브라우저 수신·화면 표시 완료가
+아니며, 프로세스 강제 종료나 연결 단절 시 종료 사건이 없거나 실패 사건만 있을 수 있습니다.
+
+| API | 기록하는 입력·출력 요약 |
+| --- | --- |
+| 피드 | 입력 `sort_by`, `category`, `subcategory`, `has_cursor`; 출력 기사 수·다음 페이지 유무·응답 본문 request_id |
+| 기사 상세 | 입력/출력 article_id·응답 본문 request_id |
+| 좋아요 | 입력 article_id; 출력 is_liked·changed·article_id |
+| 분류 | 입력 category(소분류); 출력 항목 수 |
+| 익명 독자 발급 | 입력 쿠키 유무만 기록. 독자 ID·서명 쿠키는 기록하지 않음 |
+| health | 출력 상태 |
+
+입력·출력 본문 전체, 쿠키·토큰, 원문 커서, SQL·파라미터, 예외 메시지는 남기지 않습니다.
+업무 응답/DB의 UUID `request_id` 계약은 유지합니다. Nginx/HTTP 요청 ID와 다를 수 있으므로
+성공 종료 로그의 `output.request_id`로 `news_impressions.request_id`를 연결합니다.
+
+DB는 `acquire_connection`(풀 대기·필요 시 신규 연결/확인), 기존 조회·저장 함수,
+`commit_and_release` 또는 `rollback_and_release`를 각각 측정합니다.
+조회·저장 함수의 구간에는 여러 SQL과 결과 변환이 들어갈 수 있으며 DB 서버만의 실행 시간은
+아닙니다. 추천 HTTP 구간은 응답 본문을 받은 뒤 `requests.post()`가 반환할 때까지이고,
+추천 서버 내부 처리와 이후 JSON·업무 응답 검증 시간은 별도로 구분합니다.
+기존 반환 기록 실패 시 503 정책은 유지합니다.
+
+### Nginx와 WAS 연결
+
+프론트 저장소의 `nginx/observability.conf`, `api-observability.conf`가 `/api/`의 JSON
+access log와 전달 헤더를 정의합니다. Nginx 이미지를 갱신하고 WAS에
+`TRUST_PROXY_TIMING_HEADERS=true`를 설정한 뒤 사용합니다. 외부 요청은 관리하는 Nginx를
+거치도록 해야 하며, 관측 헤더는 인증 수단이 아닙니다.
+
+- Nginx는 외부 요청 ID·관측 시각을 덮어쓰고 자체 `$request_id`를 전달합니다.
+- `nginx_location_entered_at_unix`: API location rewrite 단계 진입 시각. TCP 첫 바이트 도착 시각과 구분합니다.
+- `nginx_forwarded_at_unix`: upstream 요청 헤더를 구성할 때 관측한 시각. Nginx 요청 안에서 캐시합니다.
+- `nginx_forward_to_was_observed_ms`: WAS 진입 시각에서 위 전달 시각을 뺀 관측값입니다.
+  Nginx~WAS 사이 대기·버퍼링·스케줄링과 시계 오차를 포함하며 순수 네트워크 전송 시간이 아닙니다.
+  음수는 값 대신 null과 `proxy_clock_skew_detected=true`를 남깁니다.
+- Nginx 완료 로그는 `$request_time`, upstream 연결·헤더 대기·응답 시간, WAS 수신·응답 준비 시각,
+  WAS가 반환한 trace ID를 같은 요청 ID로 기록합니다. upstream 시간은 재시도 시 여러 값이나 `-`일 수 있습니다.
+- 행동 수집 모드의 피드는 Nginx → `behavior-proxy` → WAS를 거칩니다. gateway가 ID·추적 헤더와
+  Nginx 시각을 전달하고 자체 수신·전달 시각도 덧붙입니다. 이 경로의 Nginx~WAS 관측값에는
+  gateway 처리가 포함됩니다. `gateway_forward_to_was_observed_ms`는 마지막 hop의 관측값입니다.
+  gateway의 `gateway.response.completed` 로그에는 WAS 왕복·후속 수집 처리·전체 시간이 있습니다.
+  gateway 내부는 별도의 span이 없고 Nginx와 WAS의 trace 문맥을 이어 줍니다.
+- 응답 헤더 `X-Request-ID`, `X-Trace-ID`, `X-WAS-Received-At`, `X-WAS-Response-Ready-At`,
+  `Server-Timing: was_ready;dur=...`는 개발자 도구 Network에서도 확인할 수 있습니다.
+
+브라우저 요청 시작·최종 수신·렌더링 완료는 브라우저 계측과 별도 수집 경로가 있어야 중앙 로그로
+남길 수 있습니다. 이 변경에는 신규 브라우저 수집 API가 없습니다. Cloud Run 기동·인스턴스
+배정 대기는 Nginx/WAS에 도착하기 전이므로 플랫폼 지표·시스템 로그에서 확인합니다.
+
+### Cloud Trace 활성화와 조회
+
+WAS는 W3C `traceparent`(호환용 `X-Cloud-Trace-Context`)를 받아 SERVER span과
+DB·추천 호출 CLIENT span을 연결합니다. 추천 HTTP 요청에도 `traceparent`를 전달합니다.
+추천 서버 내부 span은 그 서버에도 계측이 있어야 보입니다. 원문 SQL·본문·예외 메시지는 span에
+넣지 않습니다. **stdout 로그를 남기는 것만으로 span이 Cloud Trace에 저장되지는 않습니다.**
+
+1. 인프라에서 Google-Built OpenTelemetry Collector를 준비합니다. Cloud Run sidecar라면
+   OTLP/gRPC `127.0.0.1:4317`과 OTLP/HTTP `127.0.0.1:4318`을 수신하고 Google Cloud로 내보냅니다.
+   실행 계정의 Trace 내보내기 권한과 API, 버퍼·재시도·메모리 설정을 함께 준비합니다.
+   `observability/collector-privacy.yaml`의 processor를 기본 설정과 병합하고 traces pipeline의
+   batch/exporter 앞에 `transform/request_privacy`를 넣습니다. Nginx 모듈의 기본 `http.target`에는
+   쿼리 문자열이 들어가며 사용자 속성만 추가해서는 원문이 제거되지 않으므로 이 필터를 적용해야 합니다.
+2. WAS에 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces`,
+   `OTEL_SERVICE_NAME=news-feed-was`, `GOOGLE_CLOUD_PROJECT`를 설정합니다.
+   `OTEL_TRACES_SAMPLER_ARG`는 새 trace의 샘플 비율(0~1, 기본 1)이고 상위 결정을 우선합니다.
+   비용과 트래픽에 맞게 운영 비율을 정합니다. 주소가 비어 있으면 외부 전송하지 않고 로그만 기록합니다.
+3. Nginx까지 span으로 보려면 frontend의 `production-tracing` 또는
+   `production-behavior-tracing` 이미지를 사용합니다. 모듈이 Nginx span을 만들고
+   추적 헤더를 WAS에 전달하며 Collector의 gRPC 포트로 전송합니다.
+4. SDK와 Nginx exporter는 비동기 배치이므로 Cloud Run 유휴 시 CPU 제한의 영향을 점검하고
+   Collector·exporter가 전송할 CPU 시간을 확보합니다. 종료 시 flush만으로 모든 전달을 보장하지 않습니다.
+5. Trace Explorer에서 응답 `X-Trace-ID`로 찾고, Logging에서는 아래처럼 조회합니다.
+   샘플링되지 않은 요청도 로그는 남지만 저장된 trace가 없을 수 있습니다.
+
+```text
+resource.type="cloud_run_revision"
+resource.labels.service_name="news-feed"
+jsonPayload.request_id="응답의 X-Request-ID 값"
+```
+
+`duration_ms`를 분포형 로그 기반 지표로, HTTP 5xx를 카운터 지표로 정의하고
+Cloud Monitoring 차트·알림을 구성하는 것은 별도 인프라 설정입니다.
+로그의 `request_id`/`event_id`를 지표 label로 사용하지 않습니다.
+GCS 싱크도 별도 설정이며 시간 단위 배치·통상 2~3시간 지연을 고려해 사후 처리합니다.
+
+검증은 JSON stdout·입출력 허용 목록·추적 부모/자식 연결·추천 헤더 전파·401/422/503/500·
+스트리밍·출력 오류와 PostgreSQL 커밋/롤백 동작을 확인합니다. 실제 Cloud Run 배포,
+Collector/IAM·대시보드·GCS 싱크는 로컬 코드 검증만으로 완료되었다고 간주하지 않습니다.
+배포 시 WAS와 Nginx 이미지를 순차 갱신하고, 문제 시 이전 이미지로 되돌립니다.
+
+공식 참고: [Cloud Run 구조화 로그](https://docs.cloud.google.com/run/docs/logging),
+[Nginx OpenTelemetry](https://nginx.org/en/docs/ngx_otel_module.html),
+[Cloud Run Collector](https://docs.cloud.google.com/stackdriver/docs/instrumentation/opentelemetry-collector-cloud-run).
+
 ## 기사 적재와 DB 관리
 
 Compose로 PostgreSQL을 시작하면 DB와 계정이 준비됩니다. **기사·좋아요 테이블과 기사 데이터는 적재 단계에서 준비**합니다. 적재기는 백엔드 루트의 `.env`에서 DB 접속값을 읽습니다.

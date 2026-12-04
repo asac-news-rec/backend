@@ -26,14 +26,26 @@ from .recommendation import build_recommended_feed_response
 from typing import Literal
 
 
+from .observability import (
+    RequestObservabilityMiddleware, configure_tracing, shutdown_tracing,
+    send_log, log_external_call, observed_connection, with_output_summary,
+)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    with database_pool():
-        yield
+    configure_tracing()
+    try:
+        with database_pool():
+            yield
+    finally:
+        shutdown_tracing()
 
 
-# root_path는 외부에서 /api 접두사를 통해 접근한다는 정보
+# /api는 Nginx의 외부 접두사입니다.
 app = FastAPI(root_path="/api", lifespan=lifespan)
+app.add_middleware(RequestObservabilityMiddleware)
+
 
 # 업무 API는 버전별 라우터로 관리합니다. /api는 Nginx의 외부 접두사입니다.
 api_v1 = APIRouter()
@@ -182,16 +194,24 @@ class SubcategoryResponse(BaseModel):
 
 
 @app.get("/health")
-def health():
+def health(request: Request):
+    # [추가 4] API 입력값 로그: 이 API는 별도 입력 파라미터가 없습니다.
+    send_log(
+        "request.validated", request.state.request_id,
+        method=request.method, path=request.url.path, input={},
+    )
     # psycopg.Error 오류가 발생하는 지가 성공/실패의 기준. db접속 및 결과조희의 성공/실패를 포함
     try:
         # 풀에서 빌린 연결은 트랜잭션 종료 후 반환한다.
-        with connect() as conn:
-            result = conn.execute("SELECT 1 AS ok").fetchone()
-        return {
+        with observed_connection(connect, lambda destination, operation: log_external_call(
+            request.state.request_id, destination, operation,
+        )) as conn:
+            with log_external_call(request.state.request_id, "db", "health_check"):
+                result = conn.execute("SELECT 1 AS ok").fetchone()
+        return with_output_summary({
             "status":"ok",
             "database":result['ok']
-        }
+        })
     except psycopg.Error as exc:
         # HTTPException : 현재 처리를 중단하고 client에 HTTP오류응답을 보내는 code
         raise HTTPException(
@@ -203,16 +223,26 @@ def health():
 @app.get("/news/{article_id}", response_model=NewsDetailResponse, include_in_schema=False)
 @api_v1.get("/news/{article_id}", response_model=NewsDetailResponse)
 def news_feed_detail(
+    request: Request,
     article_id: str,
     reader_id: Annotated[str, Depends(require_reader_id)],
 ):
+    # [추가 4] URL 경로에서 검증된 기사 ID를 기록합니다.
+    send_log(
+        "request.validated", request.state.request_id,
+        method=request.method, path=request.url.path,
+        input={"article_id": article_id},
+    )
     try:
-        with connect() as conn:
-            content = fetch_news_detail(
-                conn,
-                article_id,
-                reader_id
-            )
+        with observed_connection(connect, lambda destination, operation: log_external_call(
+            request.state.request_id, destination, operation,
+        )) as conn:
+            with log_external_call(request.state.request_id, "db", "fetch_news_detail"):
+                content = fetch_news_detail(
+                    conn,
+                    article_id,
+                    reader_id
+                )
             if content is None:
                 raise HTTPException(
                     status_code=404,
@@ -220,10 +250,11 @@ def news_feed_detail(
             )
 
             view_id = uuid7()
-            save_article_view(conn,
-                            view_id,
-                            reader_id,
-                            article_id)
+            with log_external_call(request.state.request_id, "db", "save_article_view"):
+                save_article_view(conn,
+                                view_id,
+                                reader_id,
+                                article_id)
 
     except psycopg.Error as exc:
         raise HTTPException(
@@ -237,23 +268,39 @@ def news_feed_detail(
         "served_at": datetime.now(timezone.utc).isoformat(),
         "content": content,
     }
-    return response
+    return with_output_summary(response)
 
 
 
 @api_v1.post("/news/feed", response_model=FeedResponse)
 def news_feed(
+    request: Request,
     body: FeedRequest,
     reader_id: Annotated[str, Depends(require_reader_id)],
 ):
+    # [추가 4] 검증된 본문의 조회 조건을 기록하며, 커서는 유무만 남깁니다.
+    send_log(
+        "request.validated", request.state.request_id,
+        method=request.method, path=request.url.path,
+        input={
+            "sort_by": body.sort_by,
+            "category": body.category,
+            "subcategory": body.subcategory,
+            "has_cursor": body.cursor is not None,
+        },
+    )
     if body.sort_by == "recommended":
+        # 추천 서버 내부가 아니라 WAS 쪽의 HTTP·DB 호출을 계측합니다.
         return build_recommended_feed_response(
             reader_id, category=body.category, subcategory=body.subcategory, cursor=body.cursor,
+            observe_call=lambda destination, operation: log_external_call(
+                request.state.request_id, destination, operation,
+            ),
         )
-    return build_feed_response(body, reader_id)
+    return build_feed_response(body, reader_id, request.state.request_id)
 
 
-def build_feed_response(body: FeedRequest, reader_id: str):
+def build_feed_response(body: FeedRequest, reader_id: str, request_id: str):
     cursor = body.cursor
 
     if body.sort_by == "latest":
@@ -287,30 +334,34 @@ def build_feed_response(body: FeedRequest, reader_id: str):
     returned_count = cursor.returned_count if cursor is not None else 0
 
     try:
-        with connect() as conn:
+        with observed_connection(connect, lambda destination, operation: log_external_call(
+            request_id, destination, operation,
+        )) as conn:
             if body.sort_by == "latest":
                 after = (
                     (cursor.published_at, cursor.article_id)
                     if cursor is not None
                     else None
                 )
-                items, has_more = fetch_news(
-                    conn,
-                    reader_id,
-                    category=body.category,
-                    subcategory=body.subcategory,
-                    after=after,
-                )
+                with log_external_call(request_id, "db", "fetch_news"):
+                    items, has_more = fetch_news(
+                        conn,
+                        reader_id,
+                        category=body.category,
+                        subcategory=body.subcategory,
+                        after=after,
+                    )
             else:
-                items, has_more = fetch_ranked_news(
-                    conn,
-                    reader_id,
-                    ranking_type=body.sort_by,
-                    category=body.category,
-                    subcategory=body.subcategory,
-                    snapshot_at=cursor.snapshot_at if cursor is not None else None,
-                    after_rank=cursor.rank_position if cursor is not None else 0,
-                )
+                with log_external_call(request_id, "db", "fetch_ranked_news"):
+                    items, has_more = fetch_ranked_news(
+                        conn,
+                        reader_id,
+                        ranking_type=body.sort_by,
+                        category=body.category,
+                        subcategory=body.subcategory,
+                        snapshot_at=cursor.snapshot_at if cursor is not None else None,
+                        after_rank=cursor.rank_position if cursor is not None else 0,
+                    )
     except LookupError as exc:
         if cursor is not None:
             raise HTTPException(
@@ -360,30 +411,36 @@ def build_feed_response(body: FeedRequest, reader_id: str):
     }
 
     try:
-        with connect() as conn:
-            save_news_impressions(conn, reader_id, response)
+        with observed_connection(connect, lambda destination, operation: log_external_call(
+            request_id, destination, operation,
+        )) as conn:
+            with log_external_call(request_id, "db", "save_news_impressions"):
+                save_news_impressions(conn, reader_id, response)
     except psycopg.Error as exc:
         raise HTTPException(
             status_code=503,
             detail="뉴스 전송내역 저장에 실패하였습니다.",
         ) from exc
 
-    return response
+    return with_output_summary(response)
 
 
 # 설정·해제 API가 공통으로 사용하는 처리 함수
-def change_like(article_id: str, reader_id: str, desired: bool):
+def change_like(article_id: str, reader_id: str, desired: bool, request_id: str):
     try:
-        with connect() as conn:
-            result = set_like(
-                conn,
-                reader_id,
-                article_id,
-                desired,
-            )
+        with observed_connection(connect, lambda destination, operation: log_external_call(
+            request_id, destination, operation,
+        )) as conn:
+            with log_external_call(request_id, "db", "set_like"):
+                result = set_like(
+                    conn,
+                    reader_id,
+                    article_id,
+                    desired,
+                )
 
         # with 블록 종료 시 DB 커밋에 성공한 뒤 응답
-        return result
+        return with_output_summary(result)
 
     except ArticleNotFound as exc:
         raise HTTPException(
@@ -400,22 +457,41 @@ def change_like(article_id: str, reader_id: str, desired: bool):
 
 @app.put("/news/{article_id}/like", include_in_schema=False)
 @api_v1.put("/news/{article_id}/like")
-def like(article_id: str, reader_id: Annotated[str, Depends(require_reader_id)]):
-    return change_like(article_id, reader_id, True)
+def like(request: Request, article_id: str, reader_id: Annotated[str, Depends(require_reader_id)]):
+    # [추가 4] 좋아요 등록 대상 기사 ID를 기록합니다.
+    send_log(
+        "request.validated", request.state.request_id,
+        method=request.method, path=request.url.path,
+        input={"article_id": article_id},
+    )
+    return change_like(article_id, reader_id, True, request.state.request_id)
 
 
 @app.delete("/news/{article_id}/like", include_in_schema=False)
 @api_v1.delete("/news/{article_id}/like")
-def unlike(article_id: str, reader_id: Annotated[str, Depends(require_reader_id)]):
-    return change_like(article_id, reader_id, False)
+def unlike(request: Request, article_id: str, reader_id: Annotated[str, Depends(require_reader_id)]):
+    # [추가 4] 좋아요 해제 대상 기사 ID를 기록합니다.
+    send_log(
+        "request.validated", request.state.request_id,
+        method=request.method, path=request.url.path,
+        input={"article_id": article_id},
+    )
+    return change_like(article_id, reader_id, False, request.state.request_id)
 
 
 @app.post("/user/anonymous", include_in_schema=False)
 @api_v1.post("/user/anonymous")
 def create_anonymous_user(
+    request: Request,
     response: Response,
     token: Annotated[str | None, Cookie(alias=READER_COOKIE)] = None,
 ):
+    # [추가 4] 인증 쿠키 값 대신 전달 여부만 기록합니다.
+    send_log(
+        "request.validated", request.state.request_id,
+        method=request.method, path=request.url.path,
+        input={"has_reader_cookie": token is not None},
+    )
     reader_id = read_reader_id(token)
     if reader_id is None:
         reader_id = str(uuid7())
@@ -430,35 +506,52 @@ def create_anonymous_user(
         )
 
     response.headers["Cache-Control"] = "no-store"
-    return {"reader_id": reader_id}
+    return with_output_summary({"reader_id": reader_id})
 
 
 @app.post("/category", response_model=CategoryResponse, include_in_schema=False)
 @api_v1.post("/category", response_model=CategoryResponse)
-def call_category():
+def call_category(request: Request):
+    # [추가 4] 대분류 조회에는 별도 입력 파라미터가 없습니다.
+    send_log(
+        "request.validated", request.state.request_id,
+        method=request.method, path=request.url.path, input={},
+    )
     try:
-        with connect() as conn:
-            rows = fetch_big_category(conn)
+        with observed_connection(connect, lambda destination, operation: log_external_call(
+            request.state.request_id, destination, operation,
+        )) as conn:
+            with log_external_call(request.state.request_id, "db", "fetch_big_category"):
+                rows = fetch_big_category(conn)
     except psycopg.Error as exc:
         raise HTTPException(
             status_code=503,
             detail="카테고리 조회에 실패했습니다.",
         ) from exc
-    return {"category_list": [row["category"] for row in rows]}
+    return with_output_summary({"category_list": [row["category"] for row in rows]})
 
 
 @app.post("/subcategory", response_model=SubcategoryResponse, include_in_schema=False)
 @api_v1.post("/subcategory", response_model=SubcategoryResponse)
-def call_subcategory(body: SubcategoryRequest):
+def call_subcategory(request: Request, body: SubcategoryRequest):
+    # [추가 4] 검증된 본문의 대분류 조건을 기록합니다.
+    send_log(
+        "request.validated", request.state.request_id,
+        method=request.method, path=request.url.path,
+        input={"category": body.category},
+    )
     try:
-        with connect() as conn:
-            rows = fetch_sub_category(conn, body.category)
+        with observed_connection(connect, lambda destination, operation: log_external_call(
+            request.state.request_id, destination, operation,
+        )) as conn:
+            with log_external_call(request.state.request_id, "db", "fetch_sub_category"):
+                rows = fetch_sub_category(conn, body.category)
     except psycopg.Error as exc:
         raise HTTPException(
             status_code=503,
             detail="소분류 조회에 실패했습니다.",
         ) from exc
-    return {"sub_category_list": [row["subcategory"] for row in rows]}
+    return with_output_summary({"sub_category_list": [row["subcategory"] for row in rows]})
 
 
 app.include_router(api_v1, prefix="/v1")

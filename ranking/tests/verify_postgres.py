@@ -36,15 +36,20 @@ def main() -> int:
                "--env", "POSTGRES_PASSWORD", "--env", "POSTGRES_DB", "postgres:16", env=env)
         started = True
         port = docker("port", name, "5432/tcp").rsplit(":", 1)[1]
+        config = {"host": "127.0.0.1", "port": port, "dbname": dbname,
+                  "user": "postgres", "password": password}
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            ready = subprocess.run(["docker", "exec", name, "pg_isready", "-U", "postgres"],
-                                   capture_output=True, timeout=5)
-            if ready.returncode == 0:
+            try:
+                # 테스트와 같은 TCP 경로로 초기화 완료·대상 DB·인증까지 확인합니다.
+                with psycopg.connect(**config, connect_timeout=1, autocommit=True) as probe:
+                    probe.execute("SELECT 1").fetchone()
+            except psycopg.OperationalError:
+                time.sleep(0.25)
+            else:
                 break
-            time.sleep(0.25)
         else:
-            raise RuntimeError("임시 PostgreSQL 시작 시간 초과")
+            raise RuntimeError("임시 PostgreSQL TCP 연결 준비 시간 초과")
         env.update({
             "RANKING_TEST_DB": dbname,
             "RANKING_TEST_HOST": "127.0.0.1",
@@ -58,8 +63,6 @@ def main() -> int:
         )
         if tests.returncode:
             return tests.returncode
-        config = {"host": "127.0.0.1", "port": port, "dbname": dbname,
-                  "user": "postgres", "password": password}
         stamp = datetime.now(timezone.utc)
         stamp = stamp.replace(minute=stamp.minute // 5 * 5, second=0, microsecond=0)
         with psycopg.connect(**config, autocommit=True) as admin:
