@@ -1,5 +1,7 @@
 """추천 API의 한 페이지에 기사 정보를 결합하고 반환 기록을 저장합니다."""
 
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timezone
 import logging
 from uuid import uuid7
@@ -11,11 +13,13 @@ import requests
 
 from .config import get_recommend_api_settings
 from .db import connect
+from .observability import observed_connection, outbound_trace_headers, with_output_summary
 from .repository import fetch_news_by_ids, save_news_impressions
 
 
 logger = logging.getLogger(__name__)
 PAGE_SIZE = 20
+type CallObserver = Callable[[str, str], AbstractContextManager[dict[str, object]]]
 
 
 class RecommendItem(BaseModel):
@@ -53,8 +57,10 @@ def request_recommendations(
     category: str | None = None,
     subcategory: str | None = None,
     cursor: str | None = None,
+    observe_call: CallObserver | None = None,
 ) -> RecommendPage:
     """후보·순위·페이지 처리를 추천 서버에 맡기고 응답을 검증합니다."""
+    observe = observe_call or (lambda _destination, _operation: nullcontext({}))
     try:
         base_url, timeout = get_recommend_api_settings()
     except ValueError as exc:
@@ -68,9 +74,11 @@ def request_recommendations(
         if value is not None
     })
     try:
-        response = requests.post(
-            f"{base_url}/v1/recommend", json=payload, timeout=timeout, allow_redirects=False,
-        )
+        with observe("inference", "request_recommendations") as details:
+            response = requests.post(
+                f"{base_url}/v1/recommend", json=payload, headers=outbound_trace_headers(), timeout=timeout, allow_redirects=False,
+            )
+            details["status_code"] = response.status_code
         if response.status_code == 400 and cursor is not None:
             error = response.json()
             if isinstance(error, dict) and error.get("field") == "body.cursor":
@@ -95,8 +103,10 @@ def build_recommended_feed_response(
     category: str | None = None,
     subcategory: str | None = None,
     cursor: str | None = None,
+    observe_call: CallObserver | None = None,
 ) -> dict:
     """추천 순서·커서를 유지하고 반환 기록 저장이 성공한 뒤 피드를 반환합니다."""
+    observe = observe_call or (lambda _destination, _operation: nullcontext({}))
     if cursor is not None and (not isinstance(cursor, str) or not cursor):
         raise HTTPException(422, "추천순에는 추천 서버가 반환한 문자열 커서가 필요합니다.")
     if category == "" or subcategory == "":
@@ -105,6 +115,7 @@ def build_recommended_feed_response(
     request_id = str(uuid7())
     page = request_recommendations(
         reader_id, request_id=request_id, category=category, subcategory=subcategory, cursor=cursor,
+        observe_call=observe_call,
     )
     response = {
         "request_id": request_id,
@@ -113,12 +124,13 @@ def build_recommended_feed_response(
         "next_cursor": page.next_cursor,
     }
     if not page.items:
-        return response
+        return with_output_summary(response)
 
     # HTTP 요청을 마친 뒤 DB 연결을 확보해 기사 조회·반환 기록 저장을 처리합니다.
     try:
-        with connect() as conn:
-            articles = fetch_news_by_ids(conn, reader_id, [item.article_id for item in page.items])
+        with observed_connection(connect, observe) as conn:
+            with observe("db", "fetch_news_by_ids"):
+                articles = fetch_news_by_ids(conn, reader_id, [item.article_id for item in page.items])
             by_id = {article["article_id"]: article for article in articles}
             if any(item.article_id not in by_id for item in page.items):
                 logger.warning("추천 기사 DB 조회 불일치 request_id=%s", request_id)
@@ -133,8 +145,9 @@ def build_recommended_feed_response(
                 }
                 for item in page.items
             ]
-            save_news_impressions(conn, reader_id, response)
+            with observe("db", "save_news_impressions"):
+                save_news_impressions(conn, reader_id, response)
     except psycopg.Error as exc:
         logger.warning("추천 기사 조회·반환 기록 저장 실패 request_id=%s", request_id)
         raise HTTPException(503, "추천 기사 조회 또는 전송내역 저장에 실패하였습니다.") from exc
-    return response
+    return with_output_summary(response)

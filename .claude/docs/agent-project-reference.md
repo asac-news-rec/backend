@@ -1,6 +1,6 @@
 # 에이전트 프로젝트 참조
 
-> Last Updated: 2026-12-01
+> Last Updated: 2026-12-02
 
 백엔드 저장소의 구조, 파일별 책임과 팀 소유권을 설명합니다.
 상태 표기(**[현재]** / **[계획]** / **[미정]**)는 [AGENTS.md](../../AGENTS.md)를 따릅니다.
@@ -10,6 +10,7 @@
 | 경로 | 역할 |
 | --- | --- |
 | `app/main.py` | FastAPI 라우트와 요청·응답 처리 |
+| `app/observability.py` | JSON stdout 운영 로그, 요청·DB·추론 호출 span, 선택적 OTLP 내보내기 |
 | `app/recommendation.py` | 추천 서버 호출·응답 검증, 추천 순서대로 기사 정보 결합·반환 기록 저장 |
 | `app/config.py`, `app/db.py` | DB 환경변수와 PostgreSQL 연결 |
 | `app/repository.py` | 피드·카테고리 조회, 좋아요·변경 이력 처리, `news_impressions` 반환 로그 저장 |
