@@ -214,6 +214,10 @@ class FeedItem(BaseModel):
     is_liked: bool
     impression_id: str
     position: int
+    model_version: str | None = None
+    score: float | None = Field(
+        default=None, ge=0, le=1, allow_inf_nan=False,
+    )
 
     @field_serializer("published_at", when_used="json")
     def serialize_published_at(self, value: datetime) -> str:

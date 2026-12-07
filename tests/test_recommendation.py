@@ -67,9 +67,15 @@ def test_recommended_pages_keep_order_cursor_positions_and_metadata(reader_clien
     first_ids = [f"article-{i}" for i in range(1, 21)]
     second_ids = [f"article-{i}" for i in range(21, 26)]
     cursor = "opaque-cursor-from-recommendation-server"
+    first_page = ranking_page(first_ids, next_cursor=cursor)
+    second_page = ranking_page(second_ids, start=21)
+    # 기사마다 점수를 달리해 응답에서 누락되거나 다른 기사에 붙는 경우를 확인합니다.
+    for page in (first_page, second_page):
+        for item in page["items"]:
+            item["score"] = round(1 - item["position"] / 100, 2)
     recommend_http.side_effect = [
-        http_response(ranking_page(first_ids, next_cursor=cursor)),
-        http_response(ranking_page(second_ids, start=21)),
+        http_response(first_page),
+        http_response(second_page),
     ]
     filters = {"sort_by": "recommended", "category": "경제", "subcategory": "증권"}
     first_conn = fake_db.set(results=[[article_row(i) for i in reversed(first_ids)]])
@@ -80,17 +86,19 @@ def test_recommended_pages_keep_order_cursor_positions_and_metadata(reader_clien
     assert [i["position"] for i in first_body["items"]] == list(range(1, 21))
     assert first_body["next_cursor"] == cursor
     UUID(first_body["request_id"])
-    # 점수·모델 버전은 반환 기록용이며 기존 프론트 기사 응답에는 노출하지 않습니다.
-    assert "score" not in first_body["items"][0]
     first_logs = [params for sql, params in first_conn.executed if "INSERT INTO public.news_impressions" in sql]
     assert len(first_logs) == 20
+    first_expected = {item["article_id"]: item for item in first_page["items"]}
     for item, row in zip(first_body["items"], first_logs, strict=True):
+        expected = first_expected[item["article_id"]]
+        assert item["score"] == expected["score"]
+        assert item["model_version"] == first_page["model_version"]
         assert row[0] == item["impression_id"]
         assert row[1] == first_body["request_id"]
         assert row[3:5] == (item["article_id"], item["position"])
-        assert row[6:] == (0.8, "test-model@7", None)
+        assert row[6:] == (expected["score"], first_page["model_version"], None)
 
-    fake_db.set(results=[[article_row(i) for i in reversed(second_ids)]])
+    second_conn = fake_db.set(results=[[article_row(i) for i in reversed(second_ids)]])
     second = reader_client.post("/v1/news/feed", json={**filters, "cursor": first_body["next_cursor"]})
     assert second.status_code == 200
     second_body = second.json()
@@ -99,6 +107,17 @@ def test_recommended_pages_keep_order_cursor_positions_and_metadata(reader_clien
     assert second_body["next_cursor"] is None
     assert second_body["request_id"] != first_body["request_id"]
     assert len({i["impression_id"] for i in first_body["items"] + second_body["items"]}) == 25
+    second_logs = [params for sql, params in second_conn.executed if "INSERT INTO public.news_impressions" in sql]
+    assert len(second_logs) == 5
+    second_expected = {item["article_id"]: item for item in second_page["items"]}
+    for item, row in zip(second_body["items"], second_logs, strict=True):
+        expected = second_expected[item["article_id"]]
+        assert item["score"] == expected["score"]
+        assert item["model_version"] == second_page["model_version"]
+        assert row[0] == item["impression_id"]
+        assert row[1] == second_body["request_id"]
+        assert row[3:5] == (item["article_id"], item["position"])
+        assert row[6:] == (expected["score"], second_page["model_version"], None)
     for index, body in enumerate((first_body, second_body)):
         call = recommend_http.call_args_list[index]
         assert call.args == ("http://recommend.test:8080/v1/recommend",)
@@ -113,6 +132,50 @@ def test_recommended_pages_keep_order_cursor_positions_and_metadata(reader_clien
     assert recommend_http.call_args_list[1].kwargs["json"]["cursor"] == cursor
     reader_id = reader_client.post("/user/anonymous").json()["reader_id"]
     assert all(call.kwargs["json"]["reader_id"] == reader_id for call in recommend_http.call_args_list)
+
+
+@pytest.mark.parametrize("sort_by", ["latest", "popular", "likes", "trending"])
+def test_non_recommended_pages_return_null_model_metadata(reader_client, fake_db, recommend_http, sort_by):
+    article_ids = [f"article-{i}" for i in range(1, 26)]
+    articles = [article_row(article_id) for article_id in article_ids]
+    if sort_by != "latest":
+        for rank, article in enumerate(articles, start=1):
+            article.update({
+                "snapshot_at": datetime(2026, 12, 1, tzinfo=timezone.utc),
+                "rank_position": rank,
+                "ranking_score": 500 - rank,  # 집계 점수를 모델의 예측 점수로 내보내지 않습니다.
+            })
+
+    body = {"sort_by": sort_by}
+    returned_count = 0
+    for rows, expected_ids in (
+        (articles[:21], article_ids[:20]),
+        (articles[20:], article_ids[20:]),
+    ):
+        connection = fake_db.set(results=[rows])
+        response = reader_client.post("/v1/news/feed", json=body)
+
+        assert response.status_code == 200
+        result = response.json()
+        assert [item["article_id"] for item in result["items"]] == expected_ids
+        assert [item["position"] for item in result["items"]] == list(
+            range(returned_count + 1, returned_count + len(expected_ids) + 1)
+        )
+        saved = [params for sql, params in connection.executed if "INSERT INTO public.news_impressions" in sql]
+        assert len(saved) == len(expected_ids)
+        for item, row in zip(result["items"], saved, strict=True):
+            assert item["model_version"] is None
+            assert item["score"] is None
+            assert row[3] == item["article_id"]
+            assert row[6:] == (None, None, None)
+        returned_count += len(expected_ids)
+        if returned_count < len(article_ids):
+            assert result["next_cursor"] is not None
+        else:
+            assert result["next_cursor"] is None
+        body["cursor"] = result["next_cursor"]
+
+    recommend_http.assert_not_called()
 
 
 def test_empty_recommendation_omits_filters_and_does_not_acquire_db(reader_client, fake_db, recommend_http):
@@ -285,8 +348,8 @@ def test_recommended_feed_reads_real_articles_likes_and_stores_metadata(
         assert row["article_id"] == item["article_id"]
         assert row["position"] == item["position"]
         assert row["served_at"] == datetime.fromisoformat(body["served_at"])
-        assert row["score"] == (0.9 if row["article_id"] == "b" else 0.8)
-        assert row["model_version"] == "test-model@7"
+        assert item["score"] == row["score"] == (0.9 if row["article_id"] == "b" else 0.8)
+        assert item["model_version"] == row["model_version"] == "test-model@7"
         assert row["features_as_of"] is None
 
 
