@@ -1,0 +1,8 @@
+# 네이버 수집기 빌드에 필요한 파일만 전송합니다.
+**
+!pyproject.toml
+!uv.lock
+!generate/
+!generate/collect_naver.py
+!generate/naver_source.py
+!generate/naver_categories.json

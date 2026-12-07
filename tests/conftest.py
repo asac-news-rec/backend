@@ -86,6 +86,8 @@ def fake_db(monkeypatch):
 
     monkeypatch.setattr(main, "connect", fake_connect)
     monkeypatch.setattr(recommendation, "connect", fake_connect)
+    # 실제 DB를 쓰지 않는 API 검사에서는 시작 시 연결 준비도 대체합니다.
+    monkeypatch.setattr(main, "database_pool", nullcontext)
 
     class Controller:
         def set(self, results=None, error=None):
@@ -192,6 +194,8 @@ def postgres_client(postgres_connection, monkeypatch, reader_cookie_settings):
     # 연결과 트랜잭션의 종료는 postgres_connection이 맡는다.
     monkeypatch.setattr(main, "connect", lambda: nullcontext(postgres_connection))
     monkeypatch.setattr(recommendation, "connect", lambda: nullcontext(postgres_connection))
+    # 이 fixture는 준비된 연결을 쓰며, 실제 풀은 pooled_client에서 검증합니다.
+    monkeypatch.setattr(main, "database_pool", nullcontext)
     with TestClient(main.app, base_url=reader_cookie_settings) as test_client:
         response = test_client.post("/user/anonymous")
         assert response.status_code == 200

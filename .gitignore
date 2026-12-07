@@ -18,6 +18,11 @@ __pycache__/
 !/generate/Dockerfile
 !/generate/Dockerfile.dockerignore
 !/generate/README.md
+!/generate/collect_naver.py
+!/generate/naver_source.py
+!/generate/naver_categories.json
+!/generate/Dockerfile.naver
+!/generate/Dockerfile.naver.dockerignore
 
 # 로컬 실행 환경·이전 생성기·테스트 출력물은 PC에만 보관합니다.
 /generate/local_airflow/

@@ -12,7 +12,7 @@ _pool = None
 
 @contextmanager
 def database_pool():
-    """FastAPI 프로세스에서 공유하는 풀을 시작하고 종료 시 닫습니다."""
+    """기준 측정용으로 사전 연결 없이 풀을 열고, 프로세스 종료 시 닫습니다."""
     global _pool
     with ConnectionPool(
         kwargs={
@@ -31,6 +31,9 @@ def database_pool():
         check=ConnectionPool.check_connection,
         open=False,
     ) as pool:
+        # min_size=0에서는 즉시 반환하며 DB 연결을 미리 생성하지 않습니다.
+        # 비교 측정 후 1로 바꾸면 이 호출이 연결 한 개의 준비를 기다립니다.
+        pool.wait(timeout=10.0)
         _pool = pool
         try:
             yield
