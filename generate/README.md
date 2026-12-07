@@ -153,3 +153,63 @@ OpenRouter 키도 `OPENROUTER_API_KEY_SECRET`에 지정한 Secret Manager 버전
 예를 들어 `<output-root>/2026-11-19/images/news-123.png`를 `gs://final-project-513508-news-thumbnails/images/2026-11-19/images/news-123.png`로 업로드합니다. DB URL은 `https://storage.googleapis.com/final-project-513508-news-thumbnails/images/2026-11-19/images/news-123.png`가 됩니다. 최상위 images와 날짜 아래 images는 기존 경로 규칙을 유지한 것입니다.
 
 PNG와 JSONL은 PVC에 먼저 기록합니다. 업로드 실패 시 DB 적재 전에 종료하며, 같은 실행을 재시도하면 백업에서 기존 기사와 PNG를 재사용합니다. 이미 업로드한 객체가 있으면 해시를 비교해 같은 파일임을 확인합니다. 생성기 실행 계정에는 버킷의 images/ 경로 아래 `storage.objects.create`, `storage.objects.get` 권한이 필요합니다. 버킷 공개 읽기 설정은 인프라에서 관리합니다. 첨부받은 운영 설명을 기준으로 경로를 반영했으며 현재 버킷의 공개 설정과 실제 쓰기 권한은 배포 전에 확인해야 합니다.
+
+## 네이버 실제 뉴스 수집
+
+**[현재 코드 / 운영 배포 전]** 네이버 수집기는 `generate/collect_naver.py`, 목록·상세 파서와
+기사 계약은 `generate/naver_source.py`, 47개 하위 분류는 `generate/naver_categories.json`에 있습니다.
+기존 가상 생성기 `generate/generate.py`와 별도의 실행 경로입니다.
+
+```bash
+uv sync --locked --group naver --no-install-project
+uv run --no-sync python -m generate.collect_naver --help
+uv run --no-sync python -m generate.collect_naver --text-model google/gemini-2.5-flash-lite
+```
+
+로컬 환경변수는 백엔드 루트 `.env`에서 읽습니다. DB는 `PGHOST`, `PGPORT`, `PGDATABASE`,
+`PGUSER`, `PGPASSWORD`를 사용합니다. OpenRouter 키는 `OPENROUTER_API_KEY`, 모델은
+`--text-model` 또는 `OPENROUTER_TEXT_MODEL`로 지정합니다. `OPENROUTER_API_KEY_SECRET`과
+`PGPASSWORD_SECRET`을 지정하면 기존 Workload Identity로 Secret Manager에서 읽습니다.
+모델 예시는 기존 검증값이며 해당 모델의 제공 여부는 실행 시 확인합니다.
+
+인프라에서 원본 식별 컬럼 `source`, `source_publisher_id`, `source_article_id`와 세 컬럼의
+UNIQUE 인덱스, `news_collection_jobs`·`news_collector_state` 및 수집기 계정 권한을 준비해야 합니다.
+수집기는 테이블을 자동 생성하지 않고 준비 여부를 검사합니다. DB 변경 DDL은 infra에서 관리합니다.
+
+수집기는 기사·대기열·본문/AI 체크포인트·재시도·요청 재개 시각을 PostgreSQL에 저장합니다.
+JSONL·캐시 파일·PVC는 사용하지 않습니다. 기사별 최대 5회 시도하고, 실패한 작업은 다음 시도
+시각 이후에 처리합니다. 중단된 Pod의 작업은 10분 임대가 만료되면 회수합니다. 네이버 403/429와
+OpenRouter 서비스 오류의 대기 시각은 DB에 보존합니다. 최종 기사 INSERT와 작업 완료는 같은
+트랜잭션으로 처리하며, 원본 키 UNIQUE와 DB 세션 잠금으로 중복 적재·실행을 제한합니다.
+완료한 작업 행만 기본 7일 후 정리하고 최종 기사·대기·실패 작업은 자동 삭제하지 않습니다.
+
+`author`는 기자명, `publisher`는 언론사, `source`는 `naver`입니다. 이미지는 네이버 원본 URL을
+기존 `image_url`에 저장하고 GCS로 복사하지 않습니다. 원문 사진 설명을 유지하며 AI는 부제·요약·태그만
+생성합니다. `url`·`source_file`은 NULL이고 원문 기사 주소는 `raw_article.source_metadata.url`에 보존합니다.
+
+### 작업 이미지와 Airflow 연결
+
+백엔드 루트를 빌드 컨텍스트로 사용합니다. 전용 dockerignore가 실행 파일 3개와 의존성 파일만 포함합니다.
+
+```bash
+docker build --platform linux/amd64 -f generate/Dockerfile.naver -t naver-news-collector:local .
+docker run --rm naver-news-collector:local python -m generate.collect_naver --help
+```
+
+이미지는 backend 루트 uv 설정의 `naver` 의존성 그룹만 설치합니다. FastAPI 이미지와 기존 생성기
+Dockerfile은 별도입니다. 이미지 업로드는 기존 Artifact Registry를 사용하며 자동 업로드 workflow는
+이번 이동 작업에서 추가하지 않았습니다.
+
+실행 DAG는 pipeline 저장소의 `dags/collect_naver_news_postgres.py`에 두고,
+이미지 안에서 `python -m generate.collect_naver`를 실행합니다.
+
+| Airflow Variable | 용도 |
+| --- | --- |
+| `news_collector_postgres_image` | 이 Dockerfile로 빌드·업로드한 전체 이미지 주소 또는 digest |
+| `news_collector_text_model` | OpenRouter 텍스트 모델 ID |
+
+새 DAG는 최초 등록 시 일시 중지됩니다. 기존 `generate_news`를 중지하고 실행 중인 작업이 끝난 뒤
+새 이미지를 등록하고 수동 실행해 확인한 다음 활성화합니다. 일정은 한국 시간 매시간 03·17·34·52분,
+`max_active_runs=1`, 회당 50기사, 네이버 요청 간격 2~5초입니다. 기존 운영 스케줄과 Variable 이름은
+이동 전과 동일합니다. 코드 변경에는 새 이미지 빌드·업로드가 필요하고 이후 모델·이미지 주소 변경은
+Variable로 처리합니다. 롤백은 새 DAG를 중지하고 실행 종료 후 이전 생성기와 설정을 사용합니다.

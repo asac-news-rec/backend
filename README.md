@@ -36,8 +36,19 @@ docker compose ps
 | 로컬 PostgreSQL | `127.0.0.1:5433` · 기본 DB `newsdb`, 사용자 `recommend` |
 
 `DB_POOL_MAX_SIZE`는 FastAPI 프로세스당 최대 PostgreSQL 연결 수입니다.
-로컬에서는 `.env`에서 조정하며 기본값은 `4`입니다. 풀은 DB 요청이 들어오면
-연결을 만들고 이후 요청에 재사용합니다. 연결을 3초 안에 얻지 못한 요청은 HTTP 503을 받습니다.
+로컬에서는 `.env`에서 조정하며 기본값은 `4`입니다. 현재는 개선 전 기준 측정을 위해
+`app/db.py`의 `min_size=0`으로 시작 시 DB 연결을 미리 만들지 않습니다.
+`pool.wait(timeout=10.0)`는 유지하지만 최소 연결 수가 0이므로 즉시 반환합니다.
+실제 연결 생성은 첫 DB 사용 요청에서 발생하며, 이후 요청은 연결을 재사용합니다.
+추가 연결이 필요하면 기존 최대 크기까지 늘어납니다.
+실행 중 연결을 3초 안에 얻지 못한 요청은 HTTP 503을 받습니다.
+
+기준 측정 후에는 `min_size=1`로 바꿔 같은 조건에서 다시 측정합니다. 이때는
+`pool.wait(timeout=10.0)`가 연결 한 개의 준비를 기다리며, 10초 안에 준비하지 못하면
+앱 시작을 실패 처리하고 풀을 닫습니다. 비교할 때는 Cloud Run 최소 인스턴스 수·CPU 설정,
+DB 풀 상한·조회 조건·새 프로세스 시작 횟수와 요청 수를 동일하게 유지합니다.
+첫 DB 사용 요청과 반복 요청을 분리하고, 연결 확보 시간뿐 아니라 WAS 시작 시간과
+클라이언트 대기 시간도 함께 기록합니다.
 
 로컬에서는 FastAPI의 8000번 포트에 직접 요청합니다(`POST /v1/news/feed`). Cloud Run의 기존 Nginx를 거치는 외부 경로는 `POST /api/v1/news/feed`입니다.
 이전 Nginx 구성은 [삭제 전 커밋의 파일](https://github.com/asac-news-rec/backend/tree/54317e07df0dc8076c2949f8d66d0368bbdd4af6/nginx)에서 확인합니다.
@@ -114,6 +125,28 @@ SDK를 종료한 뒤 앱 라이프사이클을 새로 시작하면 캐시도 초
 stdout 기록 실패는 일반적인 출력 실패 알림만 stderr에 남기며 업무 응답을 바꾸지 않습니다.
 강제 종료·출력 오류·라우팅 오류까지 무손실을 보장하는 감사 원장은 아닙니다.
 
+시작 단계도 같은 JSON stdout으로 기록합니다. HTTP 요청이 아니므로 `request_id=null`이며,
+한 번의 앱 시작은 UUIDv7 `startup_id`로 묶습니다. `instance.revision`과 `instance.pid`로
+리비전·프로세스도 구분합니다. 성공 시 다음 세 이벤트가 순서대로 출력됩니다.
+
+| 사건 | 기록하는 내용 |
+| --- | --- |
+| `startup.started` | ASGI lifespan 초기화 시작 시각 |
+| `db.pool.ready` | DB 풀 초기화의 시작/완료 시각과 `duration_ms`. `min_size=0`은 실제 접속을 포함하지 않고, `1`은 연결 한 개 준비를 포함 |
+| `startup.completed` | ASGI 초기화 시작부터 준비 완료까지의 `duration_ms`, `timing.total_ms`, `timing.db_pool_init_ms` |
+
+풀 초기화 실패는 `db.pool.failed`와 `startup.failed`에 경과 시간·예외 클래스명을 남기고
+시작을 중단합니다. `min_size=0`에서는 시작 시 실제 DB 접속 여부를 확인하지 않으므로
+접속 오류는 첫 연결 확보 때 드러날 수 있습니다. 추적 설정 실패는 `startup.failed`의 `stage=tracing`으로 구분합니다.
+실패 이벤트에는 비밀번호·접속 문자열·예외 메시지를 넣지 않습니다.
+WAS 시작 시간의 측정 범위는 **ASGI lifespan 초기화 시작부터 요청 수락 준비 직전**입니다.
+컨테이너 기동·Python 모듈 import·Cloud Run의 인스턴스 대기는 포함하지 않으며,
+Cloud Run의 자동 기동 지표와 별도로 비교합니다. DB 풀 초기화 시간은 WAS 초기화 시간에 포함됩니다.
+현재 `min_size=0`의 `timing.db_pool_init_ms`는 풀 객체 준비 시간이며 실제 DB 접속 시간은 아닙니다.
+시작 단계의 연결 준비는 HTTP 요청의 `timing.db_ms`·`db_pool_wait_ms`에 합산하지 않습니다.
+Log Explorer에서 `jsonPayload.event="startup.completed"`로 완료 로그를 조회하고,
+`jsonPayload.startup_id`로 해당 시작의 로그를 함께 찾을 수 있습니다.
+
 | 사건 | 관측 기준 |
 | --- | --- |
 | `request.received` | WAS의 ASGI 미들웨어 진입 시각·메서드·경로 |
@@ -159,7 +192,7 @@ Cloud Run 컨테이너 기동 대기 시간이 실제로 발생했다는 증명�
 
 | API | 기록하는 입력·출력 요약 |
 | --- | --- |
-| 피드 | 입력 `sort_by`, `category`, `subcategory`, `has_cursor`; 출력 기사 수·다음 페이지 유무·응답 본문 request_id |
+| 피드 | 입력 `sort_by`, `category`, `subcategory`, `has_cursor`; 출력 기사 수·다음 페이지 유무, 별도 `feed_request_id`로 피드 반환 번호 기록 |
 | 기사 상세 | 입력/출력 article_id·응답 본문 request_id |
 | 좋아요 | 입력 article_id; 출력 is_liked·changed·article_id |
 | 분류 | 입력 category(소분류); 출력 항목 수 |
@@ -167,8 +200,21 @@ Cloud Run 컨테이너 기동 대기 시간이 실제로 발생했다는 증명�
 | health | 출력 상태 |
 
 입력·출력 본문 전체, 쿠키·토큰, 원문 커서, SQL·파라미터, 예외 메시지는 남기지 않습니다.
-업무 응답/DB의 UUID `request_id` 계약은 유지합니다. Nginx/HTTP 요청 ID와 다를 수 있으므로
-성공 종료 로그의 `output.request_id`로 `news_impressions.request_id`를 연결합니다.
+운영 로그의 `request_id`(A)는 기존처럼 HTTP 요청의 `X-Request-ID`이며, 없거나 유효하지 않으면
+WAS가 UUIDv7으로 생성합니다. 기존 대시보드의 `jsonPayload.request_id` 조회는 유지합니다.
+피드 응답 본문·DB `news_impressions.request_id`·추론 요청 본문의 `request_id`(B)는 기존 UUIDv7
+발급·저장 계약을 유지하고, 운영 로그에서는 최상위 `feed_request_id`로 구분합니다.
+
+```json
+{"request_id":"운영 요청 번호 A","feed_request_id":"기존 피드 반환 번호 B"}
+```
+
+B가 발급된 시점부터 현재 요청의 로그 문맥에 연결하므로 이후 DB·추론 호출의 성공/실패와
+최종 응답 로그에 함께 기록됩니다. 추천순은 추론 호출 전, 나머지 정렬은 피드 응답을 구성한 뒤
+반환 내역을 저장하기 전에 연결합니다. B 발급 전 로그에는 `feed_request_id`가 없으며 A로
+해당 요청의 전체 과정을 찾습니다. 피드 로그의 기존 `output.request_id`는 이 필드로 옮기고,
+`output`에는 기사 수·다음 페이지 유무를 남깁니다. 기사 상세의 별도 응답 번호는 기존처럼
+`output.request_id`에 기록합니다. 이미 수집된 과거 로그의 필드명은 변경되지 않습니다.
 
 DB는 `acquire_connection`(풀 대기·필요 시 신규 연결/확인), 기존 조회·저장 함수,
 `commit_and_release` 또는 `rollback_and_release`를 각각 측정합니다.
@@ -176,6 +222,40 @@ DB는 `acquire_connection`(풀 대기·필요 시 신규 연결/확인), 기존 
 아닙니다. 추천 HTTP 구간은 응답 본문을 받은 뒤 `requests.post()`가 반환할 때까지이고,
 추천 서버 내부 처리와 이후 JSON·업무 응답 검증 시간은 별도로 구분합니다.
 기존 반환 기록 실패 시 503 정책은 유지합니다.
+
+### 조회 요청으로 로그 확인
+
+`scripts/query_feed.py`는 익명 독자 쿠키를 발급받은 뒤 같은 쿠키로 피드를 순차 조회합니다.
+기본값은 최신순 5회이며 응답 후 다음 요청까지 1초 대기합니다. 별도 패키지 추가는 없습니다.
+`--count` 대신 `--duration-minutes`를 지정하면 쿠키 발급이 끝난 시점부터 지정한 시간 동안
+반복합니다. 두 옵션은 함께 사용할 수 없으며, `--interval`로 요청 사이의 대기 시간을 바꿉니다.
+
+```bash
+# 로컬 FastAPI 직접 조회
+uv run --no-sync python scripts/query_feed.py http://127.0.0.1:8000
+
+# YOUR-SERVICE 주소를 실제 Cloud Run 주소로 교체합니다. 외부 API 접두사 /api를 포함합니다.
+uv run --no-sync python scripts/query_feed.py "https://YOUR-SERVICE.run.app/api" --count 10
+
+# 추론 호출이 포함된 추천순 조회
+uv run --no-sync python scripts/query_feed.py "https://YOUR-SERVICE.run.app/api" --sort-by recommended
+
+# 30분 동안 추천순 반복 조회, 각 응답 후 2초 대기
+uv run --no-sync python scripts/query_feed.py "https://YOUR-SERVICE.run.app/api" \
+  --duration-minutes 30 --interval 2 --sort-by recommended
+```
+
+시간 지정 모드에서는 HTTP 오류·통신 실패도 기록한 뒤 다음 간격에 다시 조회합니다.
+첫 익명 독자 발급이 실패하면 종료하며, 횟수 지정 모드도 조회 실패 시 종료합니다.
+`Ctrl+C`로 중단할 수 있습니다. 지정 시간이 지나면 새 요청은 보내지 않으며,
+이미 진행 중인 요청의 응답 또는 타임아웃을 기다리느라 종료가 늦어질 수 있습니다.
+
+출력은 상태 코드·기사 수·클라이언트 왕복 시간·요청 ID 요약이며 쿠키는 출력하지 않습니다.
+`client_elapsed_ms`는 프록시·네트워크 등을 포함한 클라이언트 관측값으로 WAS의 `duration_ms`와 다릅니다.
+`log_request_id`는 A, `response_request_id`는 B입니다. A를 받지 못했으면 B를
+`jsonPayload.feed_request_id`로 검색한 뒤 해당 로그의 `request_id`로 전체 과정을 조회합니다.
+이 변경을 배포하기 전 피드 로그는 기존 `jsonPayload.output.request_id`로 검색합니다.
+Cloud Run의 공개 경로를 사용하면 기존 Nginx·프록시 경로를 거치며, 동작이나 설정을 변경하지 않습니다.
 
 ### Nginx와 WAS 연결
 
@@ -348,8 +428,11 @@ API 롤백 시 이전 백엔드 이미지로 되돌리고 프론트는 `latest`�
 [현재 코드 / 운영 연결 검증 필요] `news_feed()`는 `recommended` 요청을
 [`app/recommendation.py`](app/recommendation.py)의 `build_recommended_feed_response()`로
 분기합니다. 나머지 정렬은 기존 `build_feed_response()`로 조회합니다.
-추천 서버에는 쿠키에서 확인한 `reader_id`, 분류 조건, `size=20`, WAS의 `request_id`와
-다음 페이지용 문자열 `cursor`를 전달합니다. 첫 조회에서는 cursor를 생략합니다.
+추천 서버에는 쿠키에서 확인한 `reader_id`, 분류 조건, `size=20`, 피드 반환 ID(B)를 담은
+기존 본문 필드 `request_id`와 다음 페이지용 문자열 `cursor`를 전달합니다.
+운영 요청 ID(A)는 `X-Request-ID` 헤더로 별도 전달하며 기존 추적 헤더도 유지합니다.
+추론 서버 자체 로그까지 A로 연결하려면 추론 담당이 이 헤더를 읽어 운영 로그에 기록해야 합니다.
+첫 조회에서는 cursor를 생략합니다.
 후보 선정·점수 계산·정렬·페이지 처리는 추천 서버가 담당합니다.
 
 추천 서버 기본 주소는 코드에 `http://10.10.0.220:8080`으로 지정되어 있습니다.
@@ -422,7 +505,7 @@ git diff --check
 
 로컬에서 PostgreSQL 통합 테스트를 실행하려면 테스트용 임시 PostgreSQL의 접속 문자열을 `POSTGRES_TEST_DSN`으로 지정합니다. 지정하지 않으면 PostgreSQL을 사용하는 테스트를 건너뜁니다.
 
-[백엔드 CI](.github/workflows/ci.yml)는 PR과 `main` 푸시에서 테스트 전용 PostgreSQL 18을 시작하고 `pytest`를 실행합니다. PR에서는 FastAPI 이미지 하나를 빌드해 [스모크 테스트](.github/scripts/smoke-containers.sh)를 실행합니다. 스크립트는 임시 컨테이너의 8000번 포트에서 `/openapi.json`의 HTTP 200과 `POST /v1/news/feed` 정의를 확인한 뒤 컨테이너와 임시 파일을 정리합니다. Nginx·화면 파일·DB 연결은 이 스크립트의 검사 대상이 아닙니다.
+[백엔드 CI](.github/workflows/ci.yml)는 PR과 `main` 푸시에서 테스트 전용 PostgreSQL 18을 시작하고 `pytest`를 실행합니다. PR에서는 FastAPI 이미지 하나를 빌드해 [스모크 테스트](.github/scripts/smoke-containers.sh)를 실행합니다. 스크립트는 검사 전용 PostgreSQL 18과 네트워크를 준비해 WAS를 시작하고, 8000번 포트에서 `/openapi.json`의 HTTP 200과 `POST /v1/news/feed` 정의를 확인합니다. `min_size=0`에서는 이 검사만으로 실제 DB 연결 성공을 확인한 것은 아닙니다. 종료 시 WAS·DB 컨테이너, 검사 DB의 임시 볼륨·네트워크·파일을 정리합니다. 운영 DB는 사용하지 않으며 Nginx·화면 파일·뉴스 데이터 조회는 이 스크립트의 검사 대상이 아닙니다.
 
 [순위 집계 CI](.github/workflows/ranking_ci.yml)는 PR과 `main` 푸시에서 전용 이미지를
 빌드하고 임시 PostgreSQL 16으로 SQL·저장·재시도·롤백과 실제 컨테이너 실행을 검증합니다.
@@ -497,6 +580,10 @@ Cloud Run 설정이 갱신되지는 않습니다. 해당 설정 변경은 인프
 [Secret 안내](https://docs.cloud.google.com/run/docs/configuring/services/secrets)를 참고합니다.
 
 Cloud Run의 DB 연결 수는 인스턴스 수와 프로세스당 풀 상한에 따라 늘어납니다.
+현재 `min_size=0`에서는 첫 DB 사용 요청 때 연결을 만들며, 이후 기존 `DB_POOL_MAX_SIZE`까지 사용합니다.
+비교 측정에서 `min_size=1`로 바꾸면 프로세스 시작 시 연결 한 개를 준비합니다.
+이 변경은 연결 준비 비용을 요청 전으로 옮기므로 최소 인스턴스가 0인 Cloud Run의
+새 인스턴스 기동 대기까지 없애지는 않습니다.
 기사 적재와 관리 접속도 포함해 Cloud SQL 연결 한도에 여유가 있도록 풀 상한을 정합니다.
 Cloud Run 실행 계정에는 Cloud SQL 연결과 해당 Secret 읽기 권한이 필요합니다. GCP 리소스 정의는 [infra 저장소](https://github.com/asac-news-rec/infra)에서 관리합니다.
 

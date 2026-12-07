@@ -20,6 +20,14 @@ ranking = [
     "psycopg[binary]==3.3.7",
     "google-cloud-secret-manager>=2.32.0",
 ]
+# 네이버 실제 뉴스 수집 작업 이미지 전용 의존성
+naver = [
+    "beautifulsoup4>=4.13,<5",
+    "google-cloud-secret-manager>=2.32.0",
+    "psycopg[binary]==3.3.7",
+    "requests>=2.32,<3",
+    "python-dotenv==1.2.4",
+]
 # OpenRouter 배치 이미지 전용 의존성
 openrouter = [
     "pydantic==2.14.2",

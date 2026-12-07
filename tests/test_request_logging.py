@@ -143,6 +143,11 @@ def test_recommendation_and_its_db_calls_use_http_request_log_id(logged_api, mon
     assert records[1]["status_code"] == 200
     assert len({record["call_id"] for record in records}) == 5
     assert "traceparent" in post.call_args.kwargs["headers"]
+    assert post.call_args.kwargs["headers"]["X-Request-ID"] == "outer-request"
+    feed_request_id = response.json()["request_id"]
+    assert post.call_args.kwargs["json"]["request_id"] == feed_request_id
+    assert feed_request_id != "outer-request"
+    assert {record["feed_request_id"] for record in records} == {feed_request_id}
 
 
 @pytest.mark.parametrize("status", [200, 503])
@@ -170,7 +175,8 @@ def test_recommended_api_records_received_http_status(logged_api, monkeypatch, s
 
 def test_recommendation_timeout_has_failure_without_response_event(logged_api, monkeypatch):
     _module, client, producer = logged_api
-    monkeypatch.setattr(recommendation.requests, "post", Mock(side_effect=requests.Timeout("private URL")))
+    post = Mock(side_effect=requests.Timeout("private URL"))
+    monkeypatch.setattr(recommendation.requests, "post", post)
 
     response = client.post("/v1/news/feed", json={"sort_by": "recommended"})
 
@@ -178,6 +184,9 @@ def test_recommendation_timeout_has_failure_without_response_event(logged_api, m
     records = log_records(producer)
     failure = next(record for record in records if record["event"] == "inference.call.failed")
     assert failure["error_type"] == "Timeout"
+    assert failure["request_id"] == post.call_args.kwargs["headers"]["X-Request-ID"]
+    assert failure["feed_request_id"] == post.call_args.kwargs["json"]["request_id"]
+    assert records[-1]["feed_request_id"] == failure["feed_request_id"]
     assert "received_at" not in failure
     assert not any(record["event"] == "inference.response.received" for record in records)
     assert "private URL" not in json.dumps(records)
@@ -195,8 +204,9 @@ def test_stdout_is_json_with_event_ids_input_output_and_trace(logged_api, fake_d
     completed = records[-1]
     assert completed["event"] == "response.completed"
     assert completed["input"]["category"] == "경제\n증권"
+    assert completed["feed_request_id"] == response.json()["request_id"]
     assert completed["output"] == {
-        "request_id": response.json()["request_id"], "item_count": 0, "has_next_cursor": False,
+        "item_count": 0, "has_next_cursor": False,
     }
     assert completed["response_bytes"] == len(response.content)
     assert "news_reader" not in json.dumps(records)

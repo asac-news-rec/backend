@@ -13,7 +13,9 @@ import requests
 
 from .config import get_recommend_api_settings
 from .db import connect
-from .observability import observed_connection, outbound_trace_headers, with_output_summary
+from .observability import (
+    bind_feed_request_id, observed_connection, outbound_request_headers, with_output_summary,
+)
 from .repository import fetch_news_by_ids, save_news_impressions
 
 
@@ -53,7 +55,7 @@ class RecommendPage(BaseModel):
 def request_recommendations(
     reader_id: str,
     *,
-    request_id: str,
+    feed_request_id: str,
     category: str | None = None,
     subcategory: str | None = None,
     cursor: str | None = None,
@@ -64,10 +66,11 @@ def request_recommendations(
     try:
         base_url, timeout = get_recommend_api_settings()
     except ValueError as exc:
-        logger.error("추천 API 설정 오류 request_id=%s", request_id)
+        logger.error("추천 API 설정 오류 feed_request_id=%s", feed_request_id)
         raise HTTPException(503, "추천 서비스 설정이 준비되지 않았습니다.") from exc
 
-    payload = {"reader_id": reader_id, "size": PAGE_SIZE, "request_id": request_id}
+    # 본문의 request_id는 기존 피드 반환 ID(B), 헤더에는 운영 요청 ID(A)를 넣습니다.
+    payload = {"reader_id": reader_id, "size": PAGE_SIZE, "request_id": feed_request_id}
     payload.update({
         name: value
         for name, value in (("category", category), ("subcategory", subcategory), ("cursor", cursor))
@@ -76,7 +79,7 @@ def request_recommendations(
     try:
         with observe("inference", "request_recommendations") as details:
             response = requests.post(
-                f"{base_url}/v1/recommend", json=payload, headers=outbound_trace_headers(), timeout=timeout, allow_redirects=False,
+                f"{base_url}/v1/recommend", json=payload, headers=outbound_request_headers(), timeout=timeout, allow_redirects=False,
             )
             details["status_code"] = response.status_code
         if response.status_code == 400 and cursor is not None:
@@ -92,7 +95,7 @@ def request_recommendations(
         if cursor is not None and page.next_cursor == cursor:
             raise ValueError("추천 커서가 다음 위치로 진행하지 않았습니다.")
     except (requests.RequestException, ValueError) as exc:
-        logger.warning("추천 API 호출·응답 검증 실패 request_id=%s", request_id)
+        logger.warning("추천 API 호출·응답 검증 실패 feed_request_id=%s", feed_request_id)
         raise HTTPException(503, "추천순을 사용할 수 없습니다.") from exc
     return page
 
@@ -112,13 +115,14 @@ def build_recommended_feed_response(
     if category == "" or subcategory == "":
         raise HTTPException(422, "전체 분류는 빈 문자열 대신 생략하거나 null로 보내 주세요.")
 
-    request_id = str(uuid7())
+    feed_request_id = str(uuid7())
+    bind_feed_request_id(feed_request_id)
     page = request_recommendations(
-        reader_id, request_id=request_id, category=category, subcategory=subcategory, cursor=cursor,
+        reader_id, feed_request_id=feed_request_id, category=category, subcategory=subcategory, cursor=cursor,
         observe_call=observe_call,
     )
     response = {
-        "request_id": request_id,
+        "request_id": feed_request_id,
         "served_at": datetime.now(timezone.utc).isoformat(),
         "items": [],
         "next_cursor": page.next_cursor,
@@ -133,7 +137,7 @@ def build_recommended_feed_response(
                 articles = fetch_news_by_ids(conn, reader_id, [item.article_id for item in page.items])
             by_id = {article["article_id"]: article for article in articles}
             if any(item.article_id not in by_id for item in page.items):
-                logger.warning("추천 기사 DB 조회 불일치 request_id=%s", request_id)
+                logger.warning("추천 기사 DB 조회 불일치 feed_request_id=%s", feed_request_id)
                 raise HTTPException(503, "추천 기사 정보를 모두 조회할 수 없습니다.")
             response["items"] = [
                 {
@@ -148,6 +152,6 @@ def build_recommended_feed_response(
             with observe("db", "save_news_impressions"):
                 save_news_impressions(conn, reader_id, response)
     except psycopg.Error as exc:
-        logger.warning("추천 기사 조회·반환 기록 저장 실패 request_id=%s", request_id)
+        logger.warning("추천 기사 조회·반환 기록 저장 실패 feed_request_id=%s", feed_request_id)
         raise HTTPException(503, "추천 기사 조회 또는 전송내역 저장에 실패하였습니다.") from exc
     return with_output_summary(response)

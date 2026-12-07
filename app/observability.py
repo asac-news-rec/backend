@@ -126,7 +126,16 @@ def outbound_trace_headers() -> dict[str, str]:
     return headers
 
 
-def send_log(event: str, request_id: str, *, event_at: str | None = None,
+def outbound_request_headers() -> dict[str, str]:
+    """현재 HTTP 요청의 운영 ID와 기존 추적 헤더를 다음 서버로 전달합니다."""
+    headers = outbound_trace_headers()
+    context = _request_context.get()
+    if context is not None:
+        headers["X-Request-ID"] = context["request_id"]
+    return headers
+
+
+def send_log(event: str, request_id: str | None, *, event_at: str | None = None,
              source: str = "was", destination: str = "was", **details) -> None:
     """출력 실패가 업무 API의 성공·실패를 바꾸지 않게 합니다."""
     logged_at = utc_now()
@@ -140,6 +149,8 @@ def send_log(event: str, request_id: str, *, event_at: str | None = None,
         "request_id": request_id, "event": event, **details,
     }
     record["time"] = record["event_at"]
+    if context and context.get("feed_request_id") is not None:
+        record["feed_request_id"] = context["feed_request_id"]
     if context and context.get("input") is not None:
         record["input"] = context["input"]
     if event == "request.validated" and context is not None:
@@ -275,12 +286,22 @@ def observed_connection(connect, observe):
             manager.__exit__(None, None, None)
 
 
+def bind_feed_request_id(feed_request_id: str) -> None:
+    """피드 반환 ID를 현재 요청에 연결해 이후 성공·실패 로그에 함께 기록합니다."""
+    context = _request_context.get()
+    if context is not None:
+        context["feed_request_id"] = feed_request_id
+
+
 def with_output_summary(value):
     """원문 응답을 복제하지 않고 공개된 결과의 크기·ID·상태만 기록합니다."""
     context = _request_context.get()
     if context is not None and isinstance(value, dict):
         output = {key: value[key] for key in ("request_id", "status", "is_liked", "changed", "article_id") if key in value}
         if "items" in value:
+            feed_request_id = output.pop("request_id", None)
+            if feed_request_id is not None:
+                bind_feed_request_id(feed_request_id)
             output.update(item_count=len(value["items"]), has_next_cursor=value.get("next_cursor") is not None)
         for field in ("category_list", "sub_category_list"):
             if field in value:
