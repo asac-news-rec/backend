@@ -1,0 +1,32 @@
+name: naver-collector-ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  collector-smoke:
+    name: Naver collector image smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build Naver collector image
+        run: docker build --platform linux/amd64 -f generate/Dockerfile.naver -t news-collector:ci-check .
+
+      - name: Check Naver collector entry point and configuration
+        run: bash .github/scripts/smoke-naver-collector.sh news-collector:ci-check
+
+      - name: Verify collector image with isolated PostgreSQL
+        run: bash .github/scripts/verify-naver-collector.sh news-collector:ci-check

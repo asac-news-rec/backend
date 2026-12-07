@@ -163,12 +163,18 @@ PNG와 JSONL은 PVC에 먼저 기록합니다. 업로드 실패 시 DB 적재 �
 ```bash
 uv sync --locked --group naver --no-install-project
 uv run --no-sync python -m generate.collect_naver --help
-uv run --no-sync python -m generate.collect_naver --text-model google/gemini-2.5-flash-lite
+OPENROUTER_TEXT_MODEL=google/gemini-2.5-flash-lite OPENROUTER_TEMPERATURE=1.2 \
+  uv run --no-sync python -m generate.collect_naver
 ```
 
 로컬 환경변수는 백엔드 루트 `.env`에서 읽습니다. DB는 `PGHOST`, `PGPORT`, `PGDATABASE`,
 `PGUSER`, `PGPASSWORD`를 사용합니다. OpenRouter 키는 `OPENROUTER_API_KEY`, 모델은
-`--text-model` 또는 `OPENROUTER_TEXT_MODEL`로 지정합니다. `OPENROUTER_API_KEY_SECRET`과
+`--text-model` 또는 `OPENROUTER_TEXT_MODEL`로 지정하고, temperature는 `--temperature` 또는
+`OPENROUTER_TEMPERATURE`로 지정합니다. 실행 인자가 환경변수보다 우선하며, 두 값 모두
+기본 고정값 없이 명시적으로 설정해야 합니다. temperature는 API 요청 전에 0~2 범위의
+유한한 숫자인지 검사합니다. 요청한 모델과 temperature는 기사 AI 메타데이터와 최근 실행
+보고서에 기록하며, AI 체크포인트는 두 값이 모두 같은 경우에만 재사용합니다.
+`OPENROUTER_API_KEY_SECRET`과
 `PGPASSWORD_SECRET`을 지정하면 기존 Workload Identity로 Secret Manager에서 읽습니다.
 모델 예시는 기존 검증값이며 해당 모델의 제공 여부는 실행 시 확인합니다.
 
@@ -197,8 +203,27 @@ docker run --rm naver-news-collector:local python -m generate.collect_naver --he
 ```
 
 이미지는 backend 루트 uv 설정의 `naver` 의존성 그룹만 설치합니다. FastAPI 이미지와 기존 생성기
-Dockerfile은 별도입니다. 이미지 업로드는 기존 Artifact Registry를 사용하며 자동 업로드 workflow는
-이번 이동 작업에서 추가하지 않았습니다.
+Dockerfile은 별도입니다. 수집기 전용 `naver-collector-ci.yml`이 PR·main 푸시에서 이미지를 빌드하고,
+`smoke-naver-collector.sh`와 `verify-naver-collector.sh`로 실행 파일·47개 분류·설정 전달 및
+임시 PostgreSQL 적재·중복 방지·재시도·요청 중단을 검사합니다. 이 검사에는 실제 뉴스·AI·GCP
+인증이 필요하지 않습니다. DB DDL은 `_test` 이름을 확인한 테스트 DB에서만 실행합니다.
+
+`naver-collector-cd.yml`은 main에서 수동 실행하거나 릴리스 공개로 시작합니다. 해당 커밋의
+`naver-collector-ci` 성공을 확인하고 이번 실행에서 빌드·검사한 동일 이미지를 Artifact Registry에
+업로드합니다. 기존 `GCP_PROJECT`, `AR_REGION`, `AR_REPOSITORY`, `GCP_SA_KEY` 설정을 사용합니다.
+이미지 주소는 `<AR_REGION>-docker.pkg.dev/<GCP_PROJECT>/<AR_REPOSITORY>/news-collector:<전체 커밋 SHA>`이며,
+Actions Summary의 **네이버 뉴스 수집기 이미지**에 표시됩니다. 기존 `generator-cd`와 `ranking-cd`는
+수집기 이미지를 만들지 않으므로 수집기 배포에는 `naver-collector-cd`를 선택합니다.
+
+로컬에서도 CI와 동일하게 검사할 수 있습니다.
+
+```bash
+bash .github/scripts/smoke-naver-collector.sh naver-news-collector:local
+bash .github/scripts/verify-naver-collector.sh naver-news-collector:local
+```
+
+두 번째 스크립트는 격리된 PostgreSQL 18과 검사 컨테이너를 실행하고 종료 시 정리합니다.
+모델 API 비용·운영 DB 변경은 없으며 로컬 Docker 또는 CI 실행기 자원을 사용합니다.
 
 실행 DAG는 pipeline 저장소의 `dags/collect_naver_news_postgres.py`에 두고,
 이미지 안에서 `python -m generate.collect_naver`를 실행합니다.
@@ -206,10 +231,33 @@ Dockerfile은 별도입니다. 이미지 업로드는 기존 Artifact Registry�
 | Airflow Variable | 용도 |
 | --- | --- |
 | `news_collector_postgres_image` | 이 Dockerfile로 빌드·업로드한 전체 이미지 주소 또는 digest |
-| `news_collector_text_model` | OpenRouter 텍스트 모델 ID |
+| `generator_text_model` | 기존 `generate_news`와 공유하는 OpenRouter 텍스트 모델 ID |
+| `generator_temperature` | 기존 `generate_news`와 공유하는 temperature |
+
+모델과 temperature는 기존 생성기의 Variable을 매번 직접 읽으므로 값을 복사하거나 별도
+`news_collector_text_model`을 등록하지 않습니다. 이미지 주소는 수집기 전용 Variable로 관리합니다.
+Airflow 환경변수로 주입할 때는 각각 `AIRFLOW_VAR_GENERATOR_TEXT_MODEL`,
+`AIRFLOW_VAR_GENERATOR_TEMPERATURE`, `AIRFLOW_VAR_NEWS_COLLECTOR_POSTGRES_IMAGE`를 사용합니다.
+이미지 주소는 `generate/Dockerfile.naver`로 빌드한 이미지여야 합니다. `news-generator`와
+`news-ranking` 이미지는 네이버 수집기 실행 파일을 포함하지 않습니다.
 
 새 DAG는 최초 등록 시 일시 중지됩니다. 기존 `generate_news`를 중지하고 실행 중인 작업이 끝난 뒤
-새 이미지를 등록하고 수동 실행해 확인한 다음 활성화합니다. 일정은 한국 시간 매시간 03·17·34·52분,
-`max_active_runs=1`, 회당 50기사, 네이버 요청 간격 2~5초입니다. 기존 운영 스케줄과 Variable 이름은
-이동 전과 동일합니다. 코드 변경에는 새 이미지 빌드·업로드가 필요하고 이후 모델·이미지 주소 변경은
-Variable로 처리합니다. 롤백은 새 DAG를 중지하고 실행 종료 후 이전 생성기와 설정을 사용합니다.
+DB 준비와 새 이미지·설정을 확인하고 활성화합니다. 실행 중이거나 대기 중인 DagRun이 없다면
+수동 실행을 요청해 검증합니다. Airflow 3.2.2에서는 Pause 상태에서 trigger해도 대기만 합니다.
+이번 temperature 지원 코드와 DAG는 처음 한 번 배포해야 하며, 이후 모델·temperature·이미지
+주소만 변경할 때는 외부 설정만 바꾸면 다음 실행에 적용됩니다. 코드 변경에는 새 이미지가 필요합니다.
+일정은 한국 시간 매시간 03·17·34·52분, `max_active_runs=1`, 회당 50기사,
+네이버 요청 간격 2~5초입니다. 롤백은 새 DAG를 중지하고 실행 종료 후 이전 생성기와 설정을 사용합니다.
+
+
+### 변경 반영 순서
+
+1. backend 변경을 main에 반영하고 `naver-collector-ci` 성공을 확인합니다.
+2. Actions → `naver-collector-cd` → Run workflow → main에서 실행합니다. 기존 릴리스의
+   `generator-cd`를 다시 실행해도 새 수집기는 배포되지 않습니다.
+3. Summary의 전체 `news-collector:<SHA>` 주소를 `news_collector_postgres_image`에 등록합니다.
+4. infra DB 준비를 확인하고 data-ml-pipeline의 변경한 DAG를 main에 반영합니다.
+5. 기존 생성기 중지·실행 종료를 확인한 뒤 새 DAG를 활성화하고 실행 결과와 실제 DB 적재를 확인합니다.
+
+배스천 명령과 상태 확인·롤백은 data-ml-pipeline README의 네이버 수집 절을 따릅니다.
+이미지 업로드와 DAG 반영은 서로 다른 저장소의 작업입니다. 이 CD는 Airflow를 직접 바꾸지 않습니다.
