@@ -251,6 +251,7 @@ def make_record(listing: dict, detail: dict, generated: dict, ai_metadata: dict)
         "published_at": detail["published_at"], "publisher": detail["publisher"],
         "author": detail["author"], "language": "ko-KR", "is_synthetic": False,
         "url": None, "image_url": detail["image_url"], "image_caption": detail["image_caption"],
+        "source_file": listing["url"],
         "source": SOURCE, "source_publisher_id": listing["publisher_id"], "source_article_id": listing["article_id"],
         "raw_article": {
             "source_metadata": {"url": listing["url"], "classifications": listing["classifications"],

@@ -191,7 +191,10 @@ OpenRouter 서비스 오류의 대기 시각은 DB에 보존합니다. 최종 �
 
 `author`는 기자명, `publisher`는 언론사, `source`는 `naver`입니다. 이미지는 네이버 원본 URL을
 기존 `image_url`에 저장하고 GCS로 복사하지 않습니다. 원문 사진 설명을 유지하며 AI는 부제·요약·태그만
-생성합니다. `url`·`source_file`은 NULL이고 원문 기사 주소는 `raw_article.source_metadata.url`에 보존합니다.
+생성합니다. 공개 API의 `url`은 NULL이며 원문 기사 주소는 `raw_article.source_metadata.url`에 보존합니다.
+기존 DB가 `source_file NOT NULL`을 요구하므로 이 컬럼에는 실제 원본 기사 URL을 적재 출처로 저장합니다.
+JSONL 파일이나 PVC를 새로 만들지는 않습니다. 이전 버전의 `source_file=NULL` AI 체크포인트도
+저장 직전에 원문 URL을 채워 AI를 다시 호출하지 않고 복구합니다. DB 스키마 변경은 필요하지 않습니다.
 
 ### 작업 이미지와 Airflow 연결
 

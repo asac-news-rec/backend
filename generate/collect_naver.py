@@ -314,8 +314,9 @@ def process_job(
             store.save_detail(job, detail)
         generated, metadata = naver.enrich_article(ai, model, detail, temperature=temperature)
         record = naver.make_record(listing, detail, generated, metadata)
-        record["source_file"] = None
         store.save_record(job, record)
+    # 이전 버전이 저장한 NULL 체크포인트도 AI 재호출 없이 기존 DB 계약에 맞춥니다.
+    record["source_file"] = listing["url"]
     record["raw_article"]["source_metadata"]["classifications"] = listing["classifications"]
     return store.finish(job, record)
 

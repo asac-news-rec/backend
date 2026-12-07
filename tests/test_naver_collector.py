@@ -1,5 +1,6 @@
 """TEST_DATABASE_URL은 이름이 _test로 끝나는 폐기 가능한 PostgreSQL DB만 허용합니다."""
 
+import ast
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -32,9 +33,7 @@ def listing(article_id="00001", publisher_id="001", subcategory="청와대"):
 
 
 def record(item=None):
-    result = naver.make_record(item or listing(), DETAIL, GENERATED, METADATA)
-    result["source_file"] = None
-    return result
+    return naver.make_record(item or listing(), DETAIL, GENERATED, METADATA)
 
 
 def response(status=200, text="", retry_after=None):
@@ -70,15 +69,17 @@ class DatabaseTests(unittest.TestCase):
         if not database.endswith("_test"):
             cls.admin.close()
             raise ValueError("테스트 전용 DB 이름은 _test로 끝나야 합니다.")
-        cls.admin.execute("""
-            CREATE TABLE IF NOT EXISTS public.news_articles (
-                id TEXT PRIMARY KEY, title TEXT NOT NULL, subtitle TEXT, summary TEXT,
-                paragraphs JSONB NOT NULL, tags JSONB, category TEXT, subcategory TEXT,
-                published_at TIMESTAMPTZ NOT NULL, author TEXT, publisher TEXT,
-                language TEXT, is_synthetic BOOLEAN, url TEXT, image_url TEXT,
-                image_caption TEXT, raw_article JSONB, source_file TEXT
-            )
-        """)
+        # 수작업으로 제약을 느슨하게 복제하지 않고 기존 적재기의 실제 DDL을 사용합니다.
+        schema_source = Path(os.environ.get(
+            "NAVER_TEST_SCHEMA_SOURCE",
+            str(Path(__file__).resolve().parents[1] / "generate/load_postgres.py"),
+        ))
+        tree = ast.parse(schema_source.read_text())
+        ddl = next(ast.literal_eval(node.value) for node in tree.body
+                   if isinstance(node, ast.Assign)
+                   and any(isinstance(target, ast.Name) and target.id == "CREATE_TABLE"
+                           for target in node.targets))
+        cls.admin.execute(ddl)
         cls.admin.execute("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'news_app') THEN CREATE ROLE news_app LOGIN PASSWORD 'local-app-only'; END IF; END $$")
         # 아래 DDL은 _test 이름 검사 이후 테스트 DB에서만 실행합니다.
         for _ in range(2):
@@ -225,13 +226,14 @@ class DatabaseTests(unittest.TestCase):
         self.admin.execute("UPDATE public.news_collection_jobs SET attempts = 4")
         old = self.store.claim("last-attempt")
         saved = record()
+        saved["source_file"] = None  # 운영에서 실패한 이전 버전의 체크포인트
         self.store.save_record(old, saved)
         self.expire()
         new = self.store.claim("recovery")
         with patch.object(naver, "enrich_article", side_effect=AssertionError("AI 재호출 금지")):
             self.assertTrue(c.process_job(self.store, new, MagicMock(), MagicMock(), MODEL, TEMPERATURE))
         stored = self.conn.execute("SELECT id, source_file, image_caption FROM public.news_articles").fetchone()
-        self.assertEqual(stored, (saved["id"], None, "원문 사진 설명"))
+        self.assertEqual(stored, (saved["id"], listing()["url"], "원문 사진 설명"))
         self.assertEqual(self.read_job()["status"], "done")
         self.assertIsNone(self.read_job()["record_payload"])
 
@@ -342,6 +344,7 @@ class DatabaseTests(unittest.TestCase):
             enrich.assert_not_called()
         raw = self.conn.execute("SELECT raw_article FROM public.news_articles").fetchone()[0]
         self.assertEqual(len(raw["source_metadata"]["classifications"]), 47)
+        self.assertEqual(self.conn.execute("SELECT source_file FROM public.news_articles").fetchone()[0], listing()["url"])
         self.assertEqual(self.store.one("SELECT metadata FROM public.news_collector_state WHERE service = 'collector'")["metadata"]["run_id"], "integration-run")
 
     def test_listing_interruption_keeps_earlier_candidates_and_next_run_skips_network(self):
