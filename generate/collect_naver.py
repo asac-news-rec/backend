@@ -283,11 +283,13 @@ def discover(store: Store, client: DbNaverClient, categories_path: Path, report:
         # 각 목록을 읽은 즉시 DB에 저장하므로 뒤쪽 분류에서 중단돼도 앞쪽 후보는 남습니다.
 
 
-def reusable(record: dict | None, model: str) -> bool:
+def reusable(record: dict | None, model: str, temperature: float) -> bool:
     if not record:
         return False
     metadata = record.get("raw_article", {}).get("ai_metadata", {})
-    if metadata.get("requested_model") != model or metadata.get("prompt_version") != naver.PROMPT_VERSION:
+    if (metadata.get("requested_model") != model
+            or metadata.get("temperature") != temperature
+            or metadata.get("prompt_version") != naver.PROMPT_VERSION):
         return False
     try:
         naver.validate_enrichment({name: record[name] for name in ("subtitle", "summary", "tags")})
@@ -296,18 +298,21 @@ def reusable(record: dict | None, model: str) -> bool:
     return True
 
 
-def process_job(store: Store, job: dict, client: DbNaverClient, ai: DbAiSession, model: str):
+def process_job(
+    store: Store, job: dict, client: DbNaverClient, ai: DbAiSession,
+    model: str, temperature: float,
+) -> bool:
     listing = job["listing_payload"]
     if naver.find_existing_articles(store.conn, [listing]):
         store.finish(job, None)
         return False
     record = job["record_payload"]
-    if not reusable(record, model):
+    if not reusable(record, model, temperature):
         detail = job["detail_payload"]
         if detail is None:
             detail = naver.parse_article_detail(client.get(listing["url"]).text, listing)
             store.save_detail(job, detail)
-        generated, metadata = naver.enrich_article(ai, model, detail)
+        generated, metadata = naver.enrich_article(ai, model, detail, temperature=temperature)
         record = naver.make_record(listing, detail, generated, metadata)
         record["source_file"] = None
         store.save_record(job, record)
@@ -322,7 +327,11 @@ def run(args) -> dict:
     model = args.text_model or os.environ.get("OPENROUTER_TEXT_MODEL")
     if not model:
         raise ValueError("--text-model 또는 OPENROUTER_TEXT_MODEL을 지정하세요.")
-    report = {"run_id": args.run_id, "status": "completed", "sections_ok": 0,
+    temperature = naver.parse_temperature(
+        args.temperature if args.temperature is not None else os.environ.get("OPENROUTER_TEMPERATURE")
+    )
+    report = {"run_id": args.run_id, "text_model": model, "temperature": temperature,
+              "status": "completed", "sections_ok": 0,
               "queued_or_updated": 0, "processed": 0, "inserted": 0, "job_errors": 0, "listing_errors": []}
     with psycopg.connect(connect_timeout=10, autocommit=True, application_name="naver-postgres-collector",
                          options="-c statement_timeout=30000 -c lock_timeout=5000 -c idle_in_transaction_session_timeout=30000") as conn:
@@ -342,7 +351,7 @@ def run(args) -> dict:
                         if job is None:
                             break
                         try:
-                            report["inserted"] += int(process_job(store, job, client, ai, model))
+                            report["inserted"] += int(process_job(store, job, client, ai, model, temperature))
                             print(f"[기사 완료] {job['source_publisher_id']}/{job['source_article_id']}", flush=True)
                         except ServiceBlocked as exc:
                             store.defer(job, exc)
@@ -368,7 +377,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--env-file", type=Path, default=naver.ROOT / ".env")
     parser.add_argument("--categories-file", type=Path, default=naver.CATEGORIES_PATH)
-    parser.add_argument("--text-model")
+    parser.add_argument("--text-model", help="OpenRouter 모델 ID. 생략 시 OPENROUTER_TEXT_MODEL")
+    parser.add_argument("--temperature", type=float,
+                        help="0~2의 유한한 숫자. 생략 시 OPENROUTER_TEMPERATURE")
     parser.add_argument("--run-id", default=str(uuid.uuid7()))
     parser.add_argument("--max-articles", type=int, default=50)
     parser.add_argument("--min-delay", type=float, default=2)

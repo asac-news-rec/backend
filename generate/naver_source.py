@@ -189,11 +189,27 @@ def validate_enrichment(data: dict) -> dict:
     return data
 
 
-def enrich_article(session: requests.Session, model: str, detail: dict) -> tuple[dict, dict]:
+def parse_temperature(value: str | float | None) -> float:
+    """외부에서 받은 sampling 값을 API 요청 전에 검증합니다."""
+    if value is None:
+        raise ValueError("--temperature 또는 OPENROUTER_TEMPERATURE을 지정하세요.")
+    try:
+        temperature = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("temperature는 0 이상 2 이하의 유한한 숫자여야 합니다.") from None
+    if not 0 <= temperature <= 2:
+        raise ValueError("temperature는 0 이상 2 이하의 유한한 숫자여야 합니다.")
+    return temperature
+
+
+def enrich_article(
+    session: requests.Session, model: str, detail: dict, *, temperature: float,
+) -> tuple[dict, dict]:
+    temperature = parse_temperature(temperature)
     response = session.post(
         "https://openrouter.ai/api/v1/chat/completions",
         json={
-            "model": model, "temperature": 0.2, "max_tokens": 2048,
+            "model": model, "temperature": temperature, "max_tokens": 2048,
             "provider": {"require_parameters": True},
             "response_format": {"type": "json_schema", "json_schema": {
                 "name": "news_enrichment", "strict": True, "schema": ENRICHMENT_SCHEMA,
@@ -221,7 +237,8 @@ def enrich_article(session: requests.Session, model: str, detail: dict) -> tuple
     except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
         raise ValueError("OpenRouter 응답을 해석하지 못했습니다.") from exc
     return generated, {"model": result.get("model", model), "requested_model": model,
-                       "prompt_version": PROMPT_VERSION, "generated_at": utc_now(), "usage": result.get("usage")}
+                       "temperature": temperature, "prompt_version": PROMPT_VERSION,
+                       "generated_at": utc_now(), "usage": result.get("usage")}
 
 
 def make_record(listing: dict, detail: dict, generated: dict, ai_metadata: dict) -> dict:

@@ -54,7 +54,7 @@ jobs:
 
       # pyproject.toml의 WAS 의존성과 test 그룹을 설치한다.
       - name: Install test dependencies
-        run: uv sync --locked --group test --no-install-project
+        run: uv sync --locked --group test --group naver --no-install-project
 
       # 기존 API 테스트와 실제 PostgreSQL 조회 테스트를 실행한다.
       - name: Run pytest

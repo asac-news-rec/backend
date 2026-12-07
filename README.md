@@ -108,7 +108,7 @@ Cloud Run은 stdout을 Cloud Logging으로 수집합니다. GCS 저장은 인프
 기존 `app/log_consumer.py`와 해당 테스트, `confluent-kafka` 의존성을 제거했습니다.
 
 ```bash
-uv sync --locked --group test --no-install-project
+uv sync --locked --group test --group naver --no-install-project
 uv run --no-sync python -m uvicorn app.main:app --reload
 ```
 
@@ -515,7 +515,7 @@ WAS가 커서를 해석하거나 추천 목록을 캐시하지 않습니다. 실
 
 ```bash
 uv python install 3.14
-uv sync --locked --group test --no-install-project
+uv sync --locked --group test --group naver --no-install-project
 uv run --no-sync python -m pytest
 docker compose config --quiet
 git diff --check
@@ -542,6 +542,13 @@ git diff --check
 기존 Actions Variables `GCP_PROJECT`·`AR_REGION`·`AR_REPOSITORY`와 Secret `GCP_SA_KEY`를
 사용합니다. 결과 주소를 Airflow의 `ranking_work_image`에 등록하는 단계는 별도입니다.
 검사 범위·비용·롤백은 [순위 집계 안내](ranking/README.md#github-actions-검사와-이미지-업로드)를 참고합니다.
+
+네이버 실제 뉴스 수집기는 `naver-collector-ci.yml`과 `naver-collector-cd.yml`로 별도 검사·업로드합니다.
+`generate/Dockerfile.naver`로 빌드한 실제 이미지에 임시 PostgreSQL을 연결해 검증하고,
+`news-collector:<전체 커밋 SHA>` 주소를 Summary에 출력합니다. 실행 중인 수집기의 설정·DAG는
+이 workflow가 변경하지 않습니다. 배포와 롤백은 [네이버 수집기 안내](generate/README.md)를
+참고하세요. 전체 pytest는 `naver` 그룹을 함께 설치하며, DB 수집기 검사는 격리된
+`TEST_DATABASE_URL`이 있을 때 실행합니다. 운영 DB에는 이 변수를 지정하지 않습니다.
 
 ## Cloud Run 배포
 
