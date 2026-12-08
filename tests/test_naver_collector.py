@@ -322,8 +322,10 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(self.store.counts(), {"pending": 1})
         self.assertEqual(self.conn.execute("SELECT count(*) FROM public.news_articles").fetchone()[0], 1)
 
-    def run_collector(self):
+    def run_collector(self, **overrides):
         args = SimpleNamespace(text_model=MODEL, temperature=TEMPERATURE, run_id="integration-run", max_articles=50, min_delay=0, max_delay=0, completed_retention_days=7, categories_file=naver.CATEGORIES_PATH)
+        for name, value in overrides.items():
+            setattr(args, name, value)
         env = {"PGHOST": "127.0.0.1", "PGDATABASE": "naver_test", "PGUSER": "news_app", "OPENROUTER_API_KEY": "fake-key"}
         with patch.dict(os.environ, env), patch.object(c.psycopg, "connect", side_effect=lambda **kw: CONNECT(self.app_dsn, **kw)), patch.object(naver, "atomic_json", create=True, side_effect=AssertionError("상태 파일 저장 금지")), patch.object(Path, "write_text", side_effect=AssertionError("파일 저장 금지")):
             return c.run(args)
@@ -357,6 +359,71 @@ class DatabaseTests(unittest.TestCase):
             second = self.run_collector()
             self.assertEqual(second["status"], "cooldown")
             get.assert_not_called()
+
+
+    def test_new_cycle_discards_only_previous_unfinished_jobs(self):
+        self.store.enqueue([listing(article_id=f"{i:05}") for i in range(1, 8)])
+        self.admin.execute("UPDATE public.news_collection_jobs SET status='retry', attempts=1 WHERE source_article_id='00002'")
+        self.admin.execute("""UPDATE public.news_collection_jobs SET status='processing', lease_token=gen_random_uuid(),
+            lease_until=clock_timestamp()-interval '1 second' WHERE source_article_id='00003'""")
+        self.admin.execute("""UPDATE public.news_collection_jobs SET status='processing', lease_token=gen_random_uuid(),
+            lease_until=clock_timestamp()+interval '1 hour' WHERE source_article_id IN ('00004','00005')""")
+        done = self.store.one("SELECT * FROM public.news_collection_jobs WHERE source_article_id='00005'")
+        self.store.finish(done, record(done["listing_payload"]))
+        self.admin.execute("UPDATE public.news_collection_jobs SET status='dead',attempts=5 WHERE source_article_id='00006'")
+        self.admin.execute("""UPDATE public.news_collection_jobs SET status='retry',last_run_id='new-cycle',
+            record_payload=%s WHERE source_article_id='00007'""", (psycopg.types.json.Jsonb(record(listing('00007'))),))
+        self.admin.execute("""INSERT INTO public.news_collector_state(service,blocked_until)
+            VALUES ('naver',clock_timestamp()+interval '1 hour')""")
+        self.assertTrue(self.store.acquire())
+        self.addCleanup(self.store.release)
+        self.assertEqual(self.store.begin_cycle('new-cycle', True), 3)
+        rows = self.conn.execute("SELECT source_article_id,status FROM public.news_collection_jobs ORDER BY source_article_id").fetchall()
+        self.assertEqual(rows, [('00004','processing'),('00005','done'),('00006','dead'),('00007','retry')])
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM public.news_articles").fetchone()[0], 1)
+        self.assertIsNotNone(self.store.blocked('naver'))
+        self.store.enqueue([listing('00008')])
+        self.assertEqual(self.store.begin_cycle('new-cycle', True), 0)
+        self.assertIsNotNone(self.store.one("SELECT * FROM public.news_collection_jobs WHERE source_article_id='00008'"))
+        cached = self.store.one("SELECT record_payload FROM public.news_collection_jobs WHERE source_article_id='00007'")
+        self.assertEqual(cached['record_payload']['summary'], GENERATED['summary'])
+
+    def test_cleanup_can_be_disabled_and_max_attempts_is_per_new_job(self):
+        self.store.enqueue([listing()], max_attempts=2)
+        self.assertEqual(self.store.begin_cycle('preserve-cycle', False), 0)
+        self.assertEqual(self.read_job()['max_attempts'], 2)
+        # 같은 기사 재발견으로 기존 실패 예산을 초기화하지 않습니다.
+        self.store.enqueue([listing()], max_attempts=5)
+        self.assertEqual(self.read_job()['max_attempts'], 2)
+        first = self.store.claim('preserve-cycle')
+        self.store.fail(first, ValueError('retryable'))
+        self.due()
+        second = self.store.claim('preserve-cycle')
+        self.store.fail(second, ValueError('retryable'))
+        self.assertEqual(self.read_job()['status'], 'dead')
+        self.assertEqual(self.read_job()['attempts'], 2)
+
+    def test_time_budget_stops_before_starting_another_article(self):
+        with patch.object(c.time, 'monotonic', return_value=10) as clock:
+            def discover(store, client, path, report, **kwargs):
+                store.enqueue([listing()], max_attempts=kwargs['max_attempts'])
+                clock.return_value = 16
+            with patch.object(c, 'discover', side_effect=discover), patch.object(c, 'process_job') as process:
+                report = self.run_collector(time_budget_seconds=5, max_attempts=2)
+        process.assert_not_called()
+        self.assertEqual(report['stop_reason'], 'time_budget')
+        self.assertEqual(report['processed'], 0)
+        self.assertEqual(self.read_job()['status'], 'pending')
+        self.assertEqual(self.read_job()['max_attempts'], 2)
+
+    def test_listing_requests_stop_when_run_budget_is_exhausted(self):
+        report = {'queued_or_updated': 0, 'sections_ok': 0, 'listing_errors': []}
+        client = MagicMock()
+        with patch.object(c.time, 'monotonic', return_value=10):
+            c.discover(self.store, client, naver.CATEGORIES_PATH, report, deadline=9)
+        client.get.assert_not_called()
+        self.assertEqual(report['stop_reason'], 'time_budget')
+        self.assertEqual(self.store.counts(), {})
 
 
 if __name__ == "__main__":

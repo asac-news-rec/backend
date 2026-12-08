@@ -1,9 +1,11 @@
 """네이버 뉴스 → OpenRouter 보강 → PostgreSQL. 파일에 진행 상태를 저장하지 않습니다."""
 
 import argparse
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -51,6 +53,60 @@ def retry_delay(attempts: int) -> timedelta:
     return timedelta(seconds=min(3600, random.uniform(seconds, seconds * 1.2)))
 
 
+def parse_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    normalized = str(value).strip().lower()
+    if normalized not in {"true", "false", "1", "0"}:
+        raise ValueError("discard-previous-unfinished는 true 또는 false여야 합니다.")
+    return normalized in {"true", "1"}
+
+
+@dataclass(frozen=True)
+class CollectionSettings:
+    max_articles: int
+    time_budget_seconds: int
+    max_attempts: int
+    discard_previous_unfinished: bool
+    min_delay: float
+    max_delay: float
+    completed_retention_days: int
+
+    @classmethod
+    def from_args(cls, args):
+        def value(name: str, environment: str, default):
+            supplied = getattr(args, name, None)
+            return supplied if supplied is not None else os.environ.get(environment, default)
+
+        def positive(name: str, environment: str, default: int) -> int:
+            raw = value(name, environment, default)
+            try:
+                number = int(str(raw))
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"{name}는 양의 정수여야 합니다.") from exc
+            if number < 1:
+                raise ValueError(f"{name}는 양의 정수여야 합니다.")
+            return number
+
+        try:
+            minimum = float(value("min_delay", "NAVER_MIN_DELAY_SECONDS", 2))
+            maximum = float(value("max_delay", "NAVER_MAX_DELAY_SECONDS", 5))
+        except (ValueError, TypeError) as exc:
+            raise ValueError("요청 간격은 숫자여야 합니다.") from exc
+        if not (math.isfinite(minimum) and math.isfinite(maximum) and 0 <= minimum <= maximum):
+            raise ValueError("요청 간격은 유한한 숫자이고 0 <= min-delay <= max-delay여야 합니다.")
+        return cls(
+            max_articles=positive("max_articles", "NAVER_MAX_ARTICLES", 250),
+            time_budget_seconds=positive("time_budget_seconds", "NAVER_TIME_BUDGET_SECONDS", 1200),
+            max_attempts=positive("max_attempts", "NAVER_MAX_ATTEMPTS", 5),
+            discard_previous_unfinished=parse_bool(value(
+                "discard_previous_unfinished", "NAVER_DISCARD_PREVIOUS_UNFINISHED", True,
+            )),
+            min_delay=minimum, max_delay=maximum,
+            completed_retention_days=positive("completed_retention_days", "NAVER_COMPLETED_RETENTION_DAYS", 7),
+        )
+
+
 class Store:
     """autocommit 연결을 사용하고 여러 쓰기를 묶을 때만 짧은 트랜잭션을 엽니다."""
 
@@ -94,7 +150,33 @@ class Store:
         """, (service, deadline, response.status_code, f"HTTP {response.status_code}"))
         raise ServiceBlocked(service, state["blocked_until"])
 
-    def enqueue(self, articles: list[dict]) -> int:
+    def begin_cycle(self, run_id: str, discard_previous_unfinished: bool) -> int:
+        """수집기 세션 잠금 획득 후 새 회차에서만 이전 미완료 작업을 정리합니다."""
+        with self.conn.transaction():
+            previous = self.one(
+                "SELECT metadata FROM public.news_collector_state WHERE service = 'collector_cycle' FOR UPDATE"
+            )
+            if previous and previous["metadata"].get("run_id") == run_id:
+                return 0
+            removed = 0
+            if discard_previous_unfinished:
+                with self.conn.cursor() as cursor:
+                    cursor.execute("""
+                        DELETE FROM public.news_collection_jobs
+                        WHERE source = %s AND last_run_id IS DISTINCT FROM %s
+                        AND (status IN ('pending', 'retry')
+                             OR (status = 'processing' AND lease_until <= clock_timestamp()))
+                    """, (naver.SOURCE, run_id))
+                    removed = cursor.rowcount
+            self.conn.execute("""
+                INSERT INTO public.news_collector_state AS s (service, metadata)
+                VALUES ('collector_cycle', %s)
+                ON CONFLICT (service) DO UPDATE SET
+                    metadata = EXCLUDED.metadata, updated_at = clock_timestamp()
+            """, (Jsonb({"run_id": run_id, "discarded_jobs": removed}),))
+        return removed
+
+    def enqueue(self, articles: list[dict], max_attempts: int = 5) -> int:
         # 같은 INSERT 안의 중복 키도 합쳐 ON CONFLICT의 중복 갱신 오류를 방지합니다.
         unique = {}
         for article in articles:
@@ -110,8 +192,8 @@ class Store:
         with self.conn.cursor() as cursor:
             cursor.execute("""
                 INSERT INTO public.news_collection_jobs AS j
-                    (source, source_publisher_id, source_article_id, listing_payload)
-                SELECT %s, item->>'publisher_id', item->>'article_id', item
+                    (source, source_publisher_id, source_article_id, listing_payload, max_attempts)
+                SELECT %s, item->>'publisher_id', item->>'article_id', item, %s
                 FROM jsonb_array_elements(%s) AS entries(item)
                 WHERE NOT EXISTS (
                     SELECT 1 FROM public.news_articles n WHERE n.source = %s
@@ -124,7 +206,7 @@ class Store:
                             (j.listing_payload->'classifications') || (EXCLUDED.listing_payload->'classifications')
                         ) AS classifications(c)
                     )), updated_at = clock_timestamp()
-            """, (naver.SOURCE, Jsonb(list(unique.values())), naver.SOURCE))
+            """, (naver.SOURCE, max_attempts, Jsonb(list(unique.values())), naver.SOURCE))
             return cursor.rowcount
 
     def claim(self, run_id: str):
@@ -265,16 +347,22 @@ class DbAiSession(requests.Session):
         return response
 
 
-def discover(store: Store, client: DbNaverClient, categories_path: Path, report: dict):
+def discover(
+    store: Store, client: DbNaverClient, categories_path: Path, report: dict,
+    *, max_attempts: int = 5, deadline: float | None = None,
+):
     config = json.loads(categories_path.read_text(encoding="utf-8"))
     targets = [(category, child) for category in config["categories"] for child in category["subcategories"]]
     if not targets:
         raise ValueError("수집할 하위 분류가 없습니다.")
     random.shuffle(targets)
     for category, child in targets:
+        if deadline is not None and time.monotonic() >= deadline:
+            report["stop_reason"] = "time_budget"
+            break
         try:
             articles = naver.parse_articles(client.get(child["url"]).text, category, child)
-            report["queued_or_updated"] += store.enqueue(articles)
+            report["queued_or_updated"] += store.enqueue(articles, max_attempts=max_attempts)
             report["sections_ok"] += 1
             print(f"[목록] {category['category']} > {child['subcategory']}: {len(articles)}건 DB 반영", flush=True)
         except (requests.RequestException, ValueError) as exc:
@@ -331,9 +419,13 @@ def run(args) -> dict:
     temperature = naver.parse_temperature(
         args.temperature if args.temperature is not None else os.environ.get("OPENROUTER_TEMPERATURE")
     )
+    settings = CollectionSettings.from_args(args)
+    started = time.monotonic()
+    deadline = started + settings.time_budget_seconds
     report = {"run_id": args.run_id, "text_model": model, "temperature": temperature,
               "status": "completed", "sections_ok": 0,
-              "queued_or_updated": 0, "processed": 0, "inserted": 0, "job_errors": 0, "listing_errors": []}
+              "queued_or_updated": 0, "processed": 0, "inserted": 0, "job_errors": 0, "listing_errors": [],
+              "discarded_jobs": 0, "stop_reason": "article_limit", "settings": asdict(settings)}
     with psycopg.connect(connect_timeout=10, autocommit=True, application_name="naver-postgres-collector",
                          options="-c statement_timeout=30000 -c lock_timeout=5000 -c idle_in_transaction_session_timeout=30000") as conn:
         store = Store(conn)
@@ -344,12 +436,19 @@ def run(args) -> dict:
             try:
                 for service in ("naver", "openrouter"):
                     store.check_allowed(service)
-                store.prune_completed(args.completed_retention_days)
-                with DbNaverClient(store, args.min_delay, args.max_delay) as client, DbAiSession(store, os.environ["OPENROUTER_API_KEY"]) as ai:
-                    discover(store, client, args.categories_file, report)
-                    for _ in range(args.max_articles):
+                report["discarded_jobs"] = store.begin_cycle(args.run_id, settings.discard_previous_unfinished)
+                print(f"[회차 시작] {args.run_id}: 이전 미완료 {report['discarded_jobs']}건 정리", flush=True)
+                store.prune_completed(settings.completed_retention_days)
+                with DbNaverClient(store, settings.min_delay, settings.max_delay) as client, DbAiSession(store, os.environ["OPENROUTER_API_KEY"]) as ai:
+                    discover(store, client, args.categories_file, report,
+                             max_attempts=settings.max_attempts, deadline=deadline)
+                    for _ in range(settings.max_articles):
+                        if time.monotonic() >= deadline:
+                            report["stop_reason"] = "time_budget"
+                            break
                         job = store.claim(args.run_id)
                         if job is None:
+                            report["stop_reason"] = "queue_empty_or_not_due"
                             break
                         try:
                             report["inserted"] += int(process_job(store, job, client, ai, model, temperature))
@@ -364,10 +463,12 @@ def run(args) -> dict:
                             print(f"[기사 실패] {job['source_publisher_id']}/{job['source_article_id']}: {type(exc).__name__}", flush=True)
                         report["processed"] += 1
             except ServiceBlocked as exc:
-                report.update(status="cooldown", service=exc.service, blocked_until=exc.until.isoformat())
+                report.update(status="cooldown", stop_reason="service_cooldown",
+                              service=exc.service, blocked_until=exc.until.isoformat())
             if report["status"] == "completed" and (report["job_errors"] or report["listing_errors"]):
                 report["status"] = "completed_with_errors"
-            report.update(finished_at=naver.utc_now(), jobs=store.counts())
+            report.update(finished_at=naver.utc_now(), jobs=store.counts(),
+                          elapsed_seconds=round(time.monotonic() - started, 3))
             store.report(report)
             return report
         finally:
@@ -382,13 +483,14 @@ def main():
     parser.add_argument("--temperature", type=float,
                         help="0~2의 유한한 숫자. 생략 시 OPENROUTER_TEMPERATURE")
     parser.add_argument("--run-id", default=str(uuid.uuid7()))
-    parser.add_argument("--max-articles", type=int, default=50)
-    parser.add_argument("--min-delay", type=float, default=2)
-    parser.add_argument("--max-delay", type=float, default=5)
-    parser.add_argument("--completed-retention-days", type=int, default=7)
+    parser.add_argument("--max-articles", type=int, help="NAVER_MAX_ARTICLES, 기본 250")
+    parser.add_argument("--time-budget-seconds", type=int, help="NAVER_TIME_BUDGET_SECONDS, 기본 1200")
+    parser.add_argument("--max-attempts", type=int, help="NAVER_MAX_ATTEMPTS, 기본 5 (최초 시도 포함)")
+    parser.add_argument("--discard-previous-unfinished", help="NAVER_DISCARD_PREVIOUS_UNFINISHED, 기본 true")
+    parser.add_argument("--min-delay", type=float, help="NAVER_MIN_DELAY_SECONDS, 기본 2")
+    parser.add_argument("--max-delay", type=float, help="NAVER_MAX_DELAY_SECONDS, 기본 5")
+    parser.add_argument("--completed-retention-days", type=int, help="NAVER_COMPLETED_RETENTION_DAYS, 기본 7")
     args = parser.parse_args()
-    if args.max_articles < 1 or args.completed_retention_days < 1 or not 0 <= args.min_delay <= args.max_delay:
-        parser.error("처리 상한·완료 보관일은 양수, 요청 간격은 0 <= min-delay <= max-delay여야 합니다.")
     load_dotenv(args.env_file, override=False)
     try:
         naver.load_runtime_secrets()

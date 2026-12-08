@@ -21,8 +21,10 @@ ENV = {"PGHOST": "unused.invalid", "PGDATABASE": "news_test", "PGUSER": "news_ap
 
 
 class NaverRuntimeSettingsTests(unittest.TestCase):
-    def run_without_network(self, *, env, text_model=None, temperature=None):
+    def run_without_network(self, *, env, text_model=None, temperature=None, **overrides):
         args = SimpleNamespace(text_model=text_model, temperature=temperature, run_id="settings-test")
+        for name, value in overrides.items():
+            setattr(args, name, value)
         store = MagicMock()
         store.acquire.return_value = False
         with patch.dict(os.environ, {**ENV, **env}, clear=True), \
@@ -91,6 +93,47 @@ class NaverRuntimeSettingsTests(unittest.TestCase):
         old_record = copy.deepcopy(record)
         del old_record["raw_article"]["ai_metadata"]["temperature"]
         self.assertFalse(collector.reusable(old_record, "test-model", 1.2))
+
+
+    def test_collection_controls_use_environment_and_cli_overrides(self):
+        env = {
+            "OPENROUTER_TEXT_MODEL": "test-model", "OPENROUTER_TEMPERATURE": "1",
+            "NAVER_MAX_ARTICLES": "180", "NAVER_TIME_BUDGET_SECONDS": "900",
+            "NAVER_MAX_ATTEMPTS": "2", "NAVER_DISCARD_PREVIOUS_UNFINISHED": "false",
+            "NAVER_MIN_DELAY_SECONDS": "3", "NAVER_MAX_DELAY_SECONDS": "6",
+            "NAVER_COMPLETED_RETENTION_DAYS": "10",
+        }
+        settings = self.run_without_network(env=env)["settings"]
+        self.assertEqual(settings, {
+            "max_articles": 180, "time_budget_seconds": 900, "max_attempts": 2,
+            "discard_previous_unfinished": False, "min_delay": 3.0,
+            "max_delay": 6.0, "completed_retention_days": 10,
+        })
+        overridden = self.run_without_network(
+            env=env, max_articles=120, max_attempts=3, discard_previous_unfinished="true", min_delay=0,
+        )["settings"]
+        self.assertEqual(overridden["max_articles"], 120)
+        self.assertEqual(overridden["max_attempts"], 3)
+        self.assertTrue(overridden["discard_previous_unfinished"])
+        self.assertEqual(overridden["min_delay"], 0)
+
+    def test_invalid_collection_controls_fail_before_database_connection(self):
+        cases = {
+            "NAVER_MAX_ARTICLES": ("0", "-1", "1.5", "nan"),
+            "NAVER_TIME_BUDGET_SECONDS": ("0", "bad"),
+            "NAVER_MAX_ATTEMPTS": ("0", "-2"),
+            "NAVER_DISCARD_PREVIOUS_UNFINISHED": ("yes", ""),
+            "NAVER_MIN_DELAY_SECONDS": ("-1", "nan", "inf", "6"),
+            "NAVER_COMPLETED_RETENTION_DAYS": ("0",),
+        }
+        for name, values in cases.items():
+            for value in values:
+                with self.subTest(name=name, value=value), patch.dict(os.environ, {
+                    **ENV, "OPENROUTER_TEXT_MODEL": "test-model", "OPENROUTER_TEMPERATURE": "1", name: value,
+                }, clear=True), patch.object(collector.psycopg, "connect") as connect:
+                    with self.assertRaises(ValueError):
+                        collector.run(SimpleNamespace(text_model=None, temperature=None, run_id="invalid"))
+                    connect.assert_not_called()
 
 
 if __name__ == "__main__":
