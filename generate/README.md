@@ -183,11 +183,40 @@ UNIQUE 인덱스, `news_collection_jobs`·`news_collector_state` 및 수집기 �
 수집기는 테이블을 자동 생성하지 않고 준비 여부를 검사합니다. DB 변경 DDL은 infra에서 관리합니다.
 
 수집기는 기사·대기열·본문/AI 체크포인트·재시도·요청 재개 시각을 PostgreSQL에 저장합니다.
-JSONL·캐시 파일·PVC는 사용하지 않습니다. 기사별 최대 5회 시도하고, 실패한 작업은 다음 시도
-시각 이후에 처리합니다. 중단된 Pod의 작업은 10분 임대가 만료되면 회수합니다. 네이버 403/429와
-OpenRouter 서비스 오류의 대기 시각은 DB에 보존합니다. 최종 기사 INSERT와 작업 완료는 같은
-트랜잭션으로 처리하며, 원본 키 UNIQUE와 DB 세션 잠금으로 중복 적재·실행을 제한합니다.
-완료한 작업 행만 기본 7일 후 정리하고 최종 기사·대기·실패 작업은 자동 삭제하지 않습니다.
+JSONL·캐시 파일·PVC는 사용하지 않습니다. 최종 기사 INSERT와 작업 완료는 같은 트랜잭션으로
+처리하며, 원본 키 UNIQUE와 DB 세션 잠금으로 중복 적재·실행을 제한합니다.
+
+**[현재 코드 / #35 운영 반영 전]** 새 회차가 실제 수집을 시작할 때 이전 회차의 pending·retry와
+임대가 만료된 processing 작업을 정리합니다. 같은 Airflow run_id의 재시도에서는 정리를 반복하지 않아
+본문·AI 체크포인트를 재사용합니다. 최종 기사, done 작업, 유효한 처리 임대와 dead 원본 ID는 보존합니다.
+완료 작업 기록은 기본 7일 후 정리하며 최종 기사 자체는 삭제하지 않습니다. collector_cycle 상태에
+회차 식별자와 정리 건수를 남기고, 서비스별 cooldown은 별도로 유지합니다. cooldown 중인 실행은
+네트워크 요청과 새 회차 정리를 시작하지 않습니다.
+
+기사별 시도 횟수는 신규 작업 생성 시 확정되며 기본 5회(최초 시도 포함)입니다. 같은 기사 재발견이나
+재시도로 시도 횟수를 초기화하지 않습니다. 중단된 Pod의 작업은 10분 임대 만료 후 회수하고,
+네이버 403/429와 OpenRouter 서비스 오류의 재개 시각은 DB에 보존합니다.
+
+다음 설정은 CLI 인자 → 환경변수 → 기본값 순서로 적용합니다. 모델·temperature는 기존처럼 별도
+필수 설정이며 아래 기본값으로 대체되지 않습니다.
+
+| 인자 | 환경변수 | 기본값 |
+| --- | --- | --- |
+| --max-articles | NAVER_MAX_ARTICLES | 250 (실패·재시도를 포함한 작업 상한) |
+| --time-budget-seconds | NAVER_TIME_BUDGET_SECONDS | 1200 |
+| --max-attempts | NAVER_MAX_ATTEMPTS | 5 |
+| --discard-previous-unfinished | NAVER_DISCARD_PREVIOUS_UNFINISHED | true |
+| --min-delay | NAVER_MIN_DELAY_SECONDS | 2 |
+| --max-delay | NAVER_MAX_DELAY_SECONDS | 5 |
+| --completed-retention-days | NAVER_COMPLETED_RETENTION_DAYS | 7 |
+
+시간 예산은 DB 연결·목록 조회·기사 처리를 포함합니다. 각 목록 조회·기사 작업을 시작하기 전에
+예산을 점검하고, 이미 지났으면 다음 작업을 시작하지 않습니다. 진행 중인 작업은 기존 timeout
+안에서 마무리합니다. 따라서 20분은 강제 종료 시간이
+아닙니다. 보고서의 settings·discarded_jobs·processed·inserted·stop_reason·elapsed_seconds를
+확인합니다. stop_reason은 article_limit, time_budget, queue_empty_or_not_due, service_cooldown입니다.
+정리 후에도 최신 목록에 다시 등장한 미수집 기사는 후보로 재등록될 수 있습니다. 이 정책은 모든
+기사를 영구 보관하는 수집이 아니라 현재 목록 중심으로 제한된 기사 수를 처리하는 방식입니다.
 
 `author`는 기자명, `publisher`는 언론사, `source`는 `naver`입니다. 이미지는 네이버 원본 URL을
 기존 `image_url`에 저장하고 GCS로 복사하지 않습니다. 원문 사진 설명을 유지하며 AI는 부제·요약·태그만
@@ -249,8 +278,15 @@ DB 준비와 새 이미지·설정을 확인하고 활성화합니다. 실행 �
 수동 실행을 요청해 검증합니다. Airflow 3.2.2에서는 Pause 상태에서 trigger해도 대기만 합니다.
 이번 temperature 지원 코드와 DAG는 처음 한 번 배포해야 하며, 이후 모델·temperature·이미지
 주소만 변경할 때는 외부 설정만 바꾸면 다음 실행에 적용됩니다. 코드 변경에는 새 이미지가 필요합니다.
-일정은 한국 시간 매시간 03·17·34·52분, `max_active_runs=1`, 회당 50기사,
-네이버 요청 간격 2~5초입니다. 롤백은 새 DAG를 중지하고 실행 종료 후 이전 생성기와 설정을 사용합니다.
+**[현재 코드 / #35·#80 운영 반영 전]** DAG는 @continuous와 비동기 시각 대기를 사용합니다.
+이전 DagRun 종료 후 다음 회차가 시작되면 기본 30~45분을 무작위로 대기한 뒤 수집기 Pod를 실행합니다.
+최초 활성화·수동 실행에도 같은 대기가 적용됩니다. 같은 run_id의 대기 목표 시각은 재시도에도 같습니다.
+대기 중 worker 슬롯과 수집기 Pod를 점유하지 않으며 max_active_runs=1을 유지합니다.
+기본 처리 예산은 최대 250개 작업 또는 20분이며, 네이버 요청 간격은 2~5초를 유지합니다.
+대기 범위와 수집기 제어값은 pipeline README의 news_collector_* Variable로 설정합니다.
+동일 회차의 Airflow 태스크 재시도는 기존처럼 최대 2회·5분 간격이며, 기사별 시도 횟수와 별개입니다.
+기존 cron은 새 DAG 배포 후 더 이상 사용하지 않습니다. 이 코드와 이미지를 먼저 배포한 후에는
+모델·temperature·이미지·처리 제어값을 설정만 바꿔 다음 실행에 반영할 수 있습니다.
 
 
 ### 변경 반영 순서
@@ -258,9 +294,14 @@ DB 준비와 새 이미지·설정을 확인하고 활성화합니다. 실행 �
 1. backend 변경을 main에 반영하고 `naver-collector-ci` 성공을 확인합니다.
 2. Actions → `naver-collector-cd` → Run workflow → main에서 실행합니다. 기존 릴리스의
    `generator-cd`를 다시 실행해도 새 수집기는 배포되지 않습니다.
-3. Summary의 전체 `news-collector:<SHA>` 주소를 `news_collector_postgres_image`에 등록합니다.
-4. infra DB 준비를 확인하고 data-ml-pipeline의 변경한 DAG를 main에 반영합니다.
+3. collector DAG를 Pause하고 기존 실행 종료를 확인합니다.
+4. Summary의 전체 news-collector:<SHA> 주소를 news_collector_postgres_image에 등록하고,
+   관련 설정과 data-ml-pipeline #80 DAG를 반영합니다. DB 스키마·권한 추가는 없습니다.
 5. 기존 생성기 중지·실행 종료를 확인한 뒤 새 DAG를 활성화하고 실행 결과와 실제 DB 적재를 확인합니다.
 
 배스천 명령과 상태 확인·롤백은 data-ml-pipeline README의 네이버 수집 절을 따릅니다.
 이미지 업로드와 DAG 반영은 서로 다른 저장소의 작업입니다. 이 CD는 Airflow를 직접 바꾸지 않습니다.
+
+#35/#80 변경을 되돌릴 때는 collector DAG Pause → 실행 종료 확인 → 이전 DAG·수집기 이미지·설정
+복원 순서로 진행합니다. 미완료 정리를 끄려면 news_collector_discard_previous_unfinished=false를
+사용합니다. 이미 정리한 대기 행은 복원되지 않습니다. 최종 뉴스와 서비스 cooldown에는 영향이 없습니다.
