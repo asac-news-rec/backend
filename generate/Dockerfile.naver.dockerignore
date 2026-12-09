@@ -6,3 +6,4 @@
 !generate/collect_naver.py
 !generate/naver_source.py
 !generate/naver_categories.json
+!generate/collector_metrics.py

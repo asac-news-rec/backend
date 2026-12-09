@@ -19,6 +19,7 @@ __pycache__/
 !/generate/Dockerfile.dockerignore
 !/generate/README.md
 !/generate/collect_naver.py
+!/generate/collector_metrics.py
 !/generate/naver_source.py
 !/generate/naver_categories.json
 !/generate/Dockerfile.naver

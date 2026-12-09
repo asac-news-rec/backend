@@ -1,0 +1,210 @@
+{
+  "displayName": "네이버 뉴스 수집기 — 처리시간·작업 결과",
+  "gridLayout": {
+    "columns": "2",
+    "widgets": [
+      {
+        "title": "처리 단계별 경과시간 — 평균",
+        "xyChart": {
+          "dataSets": [
+            {
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"logging.googleapis.com/user/naver_collector/stage_wall_ms\" resource.type=\"k8s_container\" resource.labels.cluster_name=\"news-rec-gke\" resource.labels.namespace_name=\"airflow\"",
+                  "aggregation": {
+                    "alignmentPeriod": "60s",
+                    "perSeriesAligner": "ALIGN_SUM",
+                    "crossSeriesReducer": "REDUCE_SUM",
+                    "groupByFields": [
+                      "metric.label.stage",
+                      "metric.label.status"
+                    ]
+                  },
+                  "secondaryAggregation": {
+                    "alignmentPeriod": "60s",
+                    "perSeriesAligner": "ALIGN_SUM",
+                    "crossSeriesReducer": "REDUCE_MEAN",
+                    "groupByFields": [
+                      "metric.label.stage",
+                      "metric.label.status"
+                    ]
+                  }
+                },
+                "unitOverride": "ms"
+              },
+              "plotType": "LINE",
+              "legendTemplate": "${metric.labels.stage} / ${metric.labels.status}",
+              "minAlignmentPeriod": "60s"
+            }
+          ],
+          "yAxis": {
+            "label": "ms",
+            "scale": "LINEAR"
+          },
+          "chartOptions": {
+            "mode": "COLOR"
+          }
+        }
+      },
+      {
+        "title": "처리 단계별 경과시간 — P95",
+        "xyChart": {
+          "dataSets": [
+            {
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"logging.googleapis.com/user/naver_collector/stage_wall_ms\" resource.type=\"k8s_container\" resource.labels.cluster_name=\"news-rec-gke\" resource.labels.namespace_name=\"airflow\"",
+                  "aggregation": {
+                    "alignmentPeriod": "60s",
+                    "perSeriesAligner": "ALIGN_SUM",
+                    "crossSeriesReducer": "REDUCE_SUM",
+                    "groupByFields": [
+                      "metric.label.stage",
+                      "metric.label.status"
+                    ]
+                  },
+                  "secondaryAggregation": {
+                    "alignmentPeriod": "60s",
+                    "perSeriesAligner": "ALIGN_PERCENTILE_95"
+                  }
+                },
+                "unitOverride": "ms"
+              },
+              "plotType": "LINE",
+              "legendTemplate": "${metric.labels.stage} / ${metric.labels.status}",
+              "minAlignmentPeriod": "60s"
+            }
+          ],
+          "yAxis": {
+            "label": "ms",
+            "scale": "LINEAR"
+          },
+          "chartOptions": {
+            "mode": "COLOR"
+          }
+        }
+      },
+      {
+        "title": "처리 단계별 스레드 CPU 시간 — 평균",
+        "xyChart": {
+          "dataSets": [
+            {
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"logging.googleapis.com/user/naver_collector/stage_thread_cpu_ms\" resource.type=\"k8s_container\" resource.labels.cluster_name=\"news-rec-gke\" resource.labels.namespace_name=\"airflow\"",
+                  "aggregation": {
+                    "alignmentPeriod": "60s",
+                    "perSeriesAligner": "ALIGN_SUM",
+                    "crossSeriesReducer": "REDUCE_SUM",
+                    "groupByFields": [
+                      "metric.label.stage",
+                      "metric.label.status"
+                    ]
+                  },
+                  "secondaryAggregation": {
+                    "alignmentPeriod": "60s",
+                    "perSeriesAligner": "ALIGN_SUM",
+                    "crossSeriesReducer": "REDUCE_MEAN",
+                    "groupByFields": [
+                      "metric.label.stage",
+                      "metric.label.status"
+                    ]
+                  }
+                },
+                "unitOverride": "ms"
+              },
+              "plotType": "LINE",
+              "legendTemplate": "${metric.labels.stage} / ${metric.labels.status}",
+              "minAlignmentPeriod": "60s"
+            }
+          ],
+          "yAxis": {
+            "label": "ms",
+            "scale": "LINEAR"
+          },
+          "chartOptions": {
+            "mode": "COLOR"
+          }
+        }
+      },
+      {
+        "title": "처리 단계별 스레드 CPU 시간 — P95",
+        "xyChart": {
+          "dataSets": [
+            {
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"logging.googleapis.com/user/naver_collector/stage_thread_cpu_ms\" resource.type=\"k8s_container\" resource.labels.cluster_name=\"news-rec-gke\" resource.labels.namespace_name=\"airflow\"",
+                  "aggregation": {
+                    "alignmentPeriod": "60s",
+                    "perSeriesAligner": "ALIGN_SUM",
+                    "crossSeriesReducer": "REDUCE_SUM",
+                    "groupByFields": [
+                      "metric.label.stage",
+                      "metric.label.status"
+                    ]
+                  },
+                  "secondaryAggregation": {
+                    "alignmentPeriod": "60s",
+                    "perSeriesAligner": "ALIGN_PERCENTILE_95"
+                  }
+                },
+                "unitOverride": "ms"
+              },
+              "plotType": "LINE",
+              "legendTemplate": "${metric.labels.stage} / ${metric.labels.status}",
+              "minAlignmentPeriod": "60s"
+            }
+          ],
+          "yAxis": {
+            "label": "ms",
+            "scale": "LINEAR"
+          },
+          "chartOptions": {
+            "mode": "COLOR"
+          }
+        }
+      },
+      {
+        "title": "기사 작업 결과 — 분당 건수",
+        "xyChart": {
+          "dataSets": [
+            {
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"logging.googleapis.com/user/naver_collector/article_outcomes\" resource.type=\"k8s_container\" resource.labels.cluster_name=\"news-rec-gke\" resource.labels.namespace_name=\"airflow\"",
+                  "aggregation": {
+                    "alignmentPeriod": "60s",
+                    "perSeriesAligner": "ALIGN_SUM",
+                    "crossSeriesReducer": "REDUCE_SUM",
+                    "groupByFields": [
+                      "metric.label.status"
+                    ]
+                  }
+                },
+                "unitOverride": "1"
+              },
+              "plotType": "STACKED_BAR",
+              "legendTemplate": "${metric.labels.status}",
+              "minAlignmentPeriod": "60s"
+            }
+          ],
+          "yAxis": {
+            "label": "건 / 1분 구간",
+            "scale": "LINEAR"
+          },
+          "chartOptions": {
+            "mode": "COLOR"
+          }
+        }
+      },
+      {
+        "title": "수집기 측정 해석",
+        "text": {
+          "format": "MARKDOWN",
+          "content": "평균·P95는 같은 1분 구간의 stage/status별 원본 분포를 합친 결과입니다. P95는 히스토그램 버킷의 근사치입니다. 기사 전체 구간과 그 하위 구간의 시간을 더하지 마세요. 스레드 CPU 시간은 CPU 사용률이 아닙니다. 실행 간 30~45분 대기에는 측정값이 없는 것이 정상입니다. run_id·원본 기사 ID별 기록은 Cloud Logging에서 조회하세요. Pod CPU·메모리는 기존 GKE 컨테이너 지표와 함께 확인하세요."
+        }
+      }
+    ]
+  }
+}

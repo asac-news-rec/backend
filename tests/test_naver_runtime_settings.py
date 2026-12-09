@@ -108,6 +108,7 @@ class NaverRuntimeSettingsTests(unittest.TestCase):
             "max_articles": 180, "time_budget_seconds": 900, "max_attempts": 2,
             "discard_previous_unfinished": False, "min_delay": 3.0,
             "max_delay": 6.0, "completed_retention_days": 10,
+            "workers": 1, "shutdown_grace_seconds": 180,
         })
         overridden = self.run_without_network(
             env=env, max_articles=120, max_attempts=3, discard_previous_unfinished="true", min_delay=0,
@@ -117,6 +118,16 @@ class NaverRuntimeSettingsTests(unittest.TestCase):
         self.assertTrue(overridden["discard_previous_unfinished"])
         self.assertEqual(overridden["min_delay"], 0)
 
+    def test_concurrency_and_shutdown_controls_use_environment_and_cli(self):
+        env = {**ENV, "OPENROUTER_TEXT_MODEL": "test-model", "OPENROUTER_TEMPERATURE": "1",
+               "NAVER_WORKERS": "3", "NAVER_SHUTDOWN_GRACE_SECONDS": "240"}
+        settings = self.run_without_network(env=env)["settings"]
+        self.assertEqual(settings["workers"], 3)
+        self.assertEqual(settings["shutdown_grace_seconds"], 240)
+        settings = self.run_without_network(env=env, workers=2, shutdown_grace_seconds=60)["settings"]
+        self.assertEqual(settings["workers"], 2)
+        self.assertEqual(settings["shutdown_grace_seconds"], 60)
+
     def test_invalid_collection_controls_fail_before_database_connection(self):
         cases = {
             "NAVER_MAX_ARTICLES": ("0", "-1", "1.5", "nan"),
@@ -125,6 +136,8 @@ class NaverRuntimeSettingsTests(unittest.TestCase):
             "NAVER_DISCARD_PREVIOUS_UNFINISHED": ("yes", ""),
             "NAVER_MIN_DELAY_SECONDS": ("-1", "nan", "inf", "6"),
             "NAVER_COMPLETED_RETENTION_DAYS": ("0",),
+            "NAVER_WORKERS": ("0", "9", "1.5", "nan"),
+            "NAVER_SHUTDOWN_GRACE_SECONDS": ("0", "901", "bad"),
         }
         for name, values in cases.items():
             for value in values:
