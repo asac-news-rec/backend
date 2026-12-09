@@ -1,0 +1,48 @@
+{
+  "name": "naver_collector/stage_thread_cpu_ms",
+  "description": "네이버 수집기의 처리 단계별 현재 스레드 CPU 사용시간 분포(ms). 원본 로그의 실행·기사 ID는 측정항목 라벨로 추출하지 않습니다.",
+  "filter": "resource.type=\"k8s_container\"\nresource.labels.cluster_name=\"news-rec-gke\"\nresource.labels.namespace_name=\"airflow\"\nresource.labels.container_name=\"base\"\nlog_id(\"stdout\")\njsonPayload.event=\"collector_stage\"\njsonPayload.stage=(\"db\" OR \"naver_queue_wait\" OR \"naver_throttle_wait\" OR \"naver_http\" OR \"openrouter_http\" OR \"listing_parse\" OR \"article_duplicate\" OR \"detail_parse\" OR \"detail_checkpoint\" OR \"record_build\" OR \"ai_checkpoint\" OR \"article_total\" OR \"ai_response_parse\")\njsonPayload.status=(\"success\" OR \"error\" OR \"skipped\" OR \"checkpoint_reused\" OR \"cache_hit\")\njsonPayload.thread_cpu_ms>=0",
+  "metricDescriptor": {
+    "metricKind": "DELTA",
+    "valueType": "DISTRIBUTION",
+    "unit": "ms",
+    "labels": [
+      {
+        "key": "stage",
+        "valueType": "STRING",
+        "description": "수집기가 제한된 이름으로 기록하는 처리 단계"
+      },
+      {
+        "key": "status",
+        "valueType": "STRING",
+        "description": "수집기가 정의한 처리 결과"
+      }
+    ]
+  },
+  "valueExtractor": "EXTRACT(jsonPayload.thread_cpu_ms)",
+  "labelExtractors": {
+    "stage": "EXTRACT(jsonPayload.stage)",
+    "status": "EXTRACT(jsonPayload.status)"
+  },
+  "bucketOptions": {
+    "explicitBuckets": {
+      "bounds": [
+        0,
+        0.1,
+        0.5,
+        1,
+        2.5,
+        5,
+        10,
+        25,
+        50,
+        100,
+        250,
+        500,
+        1000,
+        2500,
+        5000
+      ]
+    }
+  }
+}

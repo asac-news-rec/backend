@@ -156,7 +156,7 @@ PNG와 JSONL은 PVC에 먼저 기록합니다. 업로드 실패 시 DB 적재 �
 
 ## 네이버 실제 뉴스 수집
 
-**[현재 코드 / 운영 배포 전]** 네이버 수집기는 `generate/collect_naver.py`, 목록·상세 파서와
+**[현재 코드 / #37 개선 운영 배포 전]** 네이버 수집기는 `generate/collect_naver.py`, 목록·상세 파서와
 기사 계약은 `generate/naver_source.py`, 47개 하위 분류는 `generate/naver_categories.json`에 있습니다.
 기존 가상 생성기 `generate/generate.py`와 별도의 실행 경로입니다.
 
@@ -209,12 +209,73 @@ JSONL·캐시 파일·PVC는 사용하지 않습니다. 최종 기사 INSERT와 
 | --min-delay | NAVER_MIN_DELAY_SECONDS | 2 |
 | --max-delay | NAVER_MAX_DELAY_SECONDS | 5 |
 | --completed-retention-days | NAVER_COMPLETED_RETENTION_DAYS | 7 |
+| --workers | NAVER_WORKERS | 1 (1~8) |
+| --shutdown-grace-seconds | NAVER_SHUTDOWN_GRACE_SECONDS | 180 (1~900초) |
 
-시간 예산은 DB 연결·목록 조회·기사 처리를 포함합니다. 각 목록 조회·기사 작업을 시작하기 전에
-예산을 점검하고, 이미 지났으면 다음 작업을 시작하지 않습니다. 진행 중인 작업은 기존 timeout
-안에서 마무리합니다. 따라서 20분은 강제 종료 시간이
-아닙니다. 보고서의 settings·discarded_jobs·processed·inserted·stop_reason·elapsed_seconds를
-확인합니다. stop_reason은 article_limit, time_budget, queue_empty_or_not_due, service_cooldown입니다.
+시간 예산은 DB 연결·목록 조회·기사 처리를 포함합니다. 마감이 지나거나 SIGTERM/SIGINT를
+수신하면 새 작업 선점과 새 외부 요청을 멈춥니다. 이미 전송한 응답은 저장을 마칠 수 있도록
+기다립니다. 종료 유예 초과는 `collector_shutdown_grace_exceeded`로 기록하며, 스레드를 강제로
+취소하지 않습니다. Airflow DAG 래퍼가 `수집 예산 + 종료 유예 + 준비 여유 120초`를 자식 전체
+실행 상한으로 적용하고, 초과 시 프로세스를 종료·회수하여 작업 실패를 전달합니다.
+기본 상한은 1500초(25분)이며 Pod 준비 600초와 Airflow 1시간 상한을 고려해 3000초 이하만
+허용합니다. CLI 직접 실행에는 DAG 래퍼의 강제 종료 보호가 없으므로 별도 실행 관리자가 필요합니다.
+
+### 기사 동시 처리·요청 제한 (#37)
+
+47개 분류의 목록과 분류 정보를 먼저 합친 뒤 기사별 본문 조회 → AI 생성 → 최종 저장을
+`ThreadPoolExecutor`로 동시 처리합니다. 작업자 수만큼만 시작 직전에 DB에서 선점하며,
+완료한 자리에 다음 기사를 배정합니다. 기사 한 건을 기다리는 동안 다른 기사 저장이 가능합니다.
+전체 회차의 advisory lock은 관리 연결 하나가 유지하고, 작업자별 DB 연결·HTTP 세션은 각각
+생성해 재사용합니다. 최대 DB 연결은 작업자 수 + 관리 연결 1개입니다. 네트워크 대기 중에는
+DB 트랜잭션을 열어두지 않으며, 관리 연결이 처리 중 임대를 주기적으로 갱신합니다.
+
+목록과 본문은 **공유 Naver limiter 하나**를 사용합니다. 네이버 HTTP 동시 요청 1개와 응답 완료 후
+2~5초 기본 간격을 유지하므로 작업자가 늘어도 네이버 요청이 동시에 폭증하지 않습니다.
+OpenRouter 동시 요청은 작업자 수 이하이며, 403/429·인증·잔액 등의 서비스 오류는 DB cooldown과
+공통 중단 신호로 신규 작업·요청을 멈춥니다. 이미 전송한 요청은 즉시 취소할 수 없습니다.
+기사 INSERT와 done 변경은 기존처럼 같은 트랜잭션이며 원본 세 컬럼의 UNIQUE를 유지합니다.
+강제 종료 직전 체크포인트에 저장하지 못한 AI 응답은 재호출될 수 있습니다.
+
+### 성능 로그와 비교
+
+`collector_stage`는 각 구간의 `wall_ms`와 현재 스레드의 `thread_cpu_ms`를 JSON 한 줄로
+기록합니다. `naver_queue_wait`(다른 요청의 통로 대기), `naver_throttle_wait`(의도한 요청 간격),
+`naver_http`, `listing_parse`, `detail_parse`, `openrouter_http`, `ai_response_parse`,
+`record_build`, `db`, `article_total`을 구분합니다. 실패도 error_type만 남기며 본문·프롬프트·키·
+예외 메시지는 포함하지 않습니다. `db.operation`은 고정된 DB 작업 이름입니다.
+
+`collector_run`은 회차 경과시간·프로세스 CPU·처리량·오류·단계별 통계·사용량을 기록하고,
+기존 `news_collector_state` 보고서에도 집계를 저장합니다. article_total과 하위 단계, 여러
+기사의 겹치는 시간을 더해 회차 시간으로 해석하지 않습니다. wall-CPU 차이에는 네트워크 외에
+명시적 대기·잠금·CPU 배정 대기도 포함됩니다. 기사/실행 ID는 로그 검색에만 사용합니다.
+
+Cloud Logging 검색 예시(단계별 계측은 이 이미지 배포 후부터 생성):
+
+```text
+resource.type="k8s_container"
+resource.labels.namespace_name="airflow"
+jsonPayload.event="collector_stage"
+jsonPayload.stage="openrouter_http"
+```
+
+로그 기반 측정항목·Monitoring 대시보드 정의와 Infra 적용 절차는
+[`observability/naver-collector/README.md`](../observability/naver-collector/README.md)에 있습니다.
+정의 파일 준비와 실제 GCP 반영은 구분하며, 이번 코드 변경이 리소스를 자동 생성하지 않습니다.
+
+동일 이미지에서 먼저 worker=1로 기준을 얻고 2 → 4로 바꾸어 신규 수집 처리량·AI 지연·429·
+CPU·메모리·연결 수·토큰/비용을 비교합니다. 모델·temperature·요청 간격·작업 상한은 함께
+변경하지 않습니다. 기사 길이·토큰 수와 체크포인트 재사용 여부도 구분합니다. 로컬의 고정
+응답 지연 비교는 동시 처리 검증이며 실제 모델 지연·운영 성능을 보장하지 않습니다.
+
+새 수집기 이미지와 #96 DAG는 새 CLI 인자 때문에 함께 전환합니다. 최초 worker 기본값은 1이며
+`news_collector_workers=2`로 활성화합니다. 문제 발생 시 우선 1로 되돌리고, 이전 이미지로
+복귀할 경우에는 이전 DAG도 함께 복원합니다. 기존 실행주기와 모델 설정, 미완료 정리 정책은
+바꾸지 않습니다. 처리량 증가로 더 많은 AI 요청을 실행하면 회당 총비용은 늘 수 있습니다.
+
+보고서의 settings·submitted·processed·inserted·duplicates_skipped·deferred·discarded_jobs·
+stop_reason·elapsed_seconds·inserted_per_minute·metrics를 확인합니다. stop_reason은
+article_limit, time_budget, queue_empty_or_not_due, service_cooldown, signal 등으로 구분합니다.
+
 정리 후에도 최신 목록에 다시 등장한 미수집 기사는 후보로 재등록될 수 있습니다. 이 정책은 모든
 기사를 영구 보관하는 수집이 아니라 현재 목록 중심으로 제한된 기사 수를 처리하는 방식입니다.
 

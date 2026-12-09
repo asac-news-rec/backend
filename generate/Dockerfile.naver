@@ -9,5 +9,5 @@ ENV PYTHONUNBUFFERED=1 \
 
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-cache --only-group naver --no-install-project
-COPY generate/collect_naver.py generate/naver_source.py generate/naver_categories.json ./generate/
+COPY generate/collect_naver.py generate/collector_metrics.py generate/naver_source.py generate/naver_categories.json ./generate/
 CMD ["python", "-m", "generate.collect_naver"]

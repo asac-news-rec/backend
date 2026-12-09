@@ -31,6 +31,8 @@ docker run --rm \
   --network "container:$postgres_container" \
   --mount "type=bind,source=$repo_root/tests,target=/tests,readonly" \
   --mount "type=bind,source=$repo_root/generate/load_postgres.py,target=/schema/load_postgres.py,readonly" \
+  --mount "type=bind,source=$repo_root/observability/naver-collector,target=/observability/naver-collector,readonly" \
+  -e NAVER_OBSERVABILITY_ROOT=/observability/naver-collector \
   -e NAVER_TEST_SCHEMA_SOURCE=/schema/load_postgres.py \
   -e PYTHONPATH=/app \
   -e TEST_DATABASE_URL=postgresql://postgres:ci-test-only@127.0.0.1:5432/naver_collector_test \

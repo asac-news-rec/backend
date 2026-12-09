@@ -1,5 +1,6 @@
 """네이버 목록·상세 파싱, OpenRouter 보강, 원본 식별자와 기사 DB 계약."""
 
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -203,7 +204,7 @@ def parse_temperature(value: str | float | None) -> float:
 
 
 def enrich_article(
-    session: requests.Session, model: str, detail: dict, *, temperature: float,
+    session: requests.Session, model: str, detail: dict, *, temperature: float, metrics=None, context=None,
 ) -> tuple[dict, dict]:
     temperature = parse_temperature(temperature)
     response = session.post(
@@ -228,14 +229,19 @@ def enrich_article(
     if response.status_code in {400, 401, 402, 403, 404, 429}:
         raise CollectionStopped(f"OpenRouter HTTP {response.status_code}: 모델·인증·잔액·한도를 확인하세요.")
     response.raise_for_status()
-    result = response.json()
-    if result.get("error"):
-        raise ValueError("OpenRouter가 오류 응답을 반환했습니다.")
-    try:
-        content = result["choices"][0]["message"]["content"]
-        generated = validate_enrichment(json.loads(content))
-    except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
-        raise ValueError("OpenRouter 응답을 해석하지 못했습니다.") from exc
+    with (metrics.span("ai_response_parse", **(context or {})) if metrics is not None else nullcontext()):
+        result = response.json()
+        if not isinstance(result, dict):
+            raise ValueError("OpenRouter 응답이 JSON 객체가 아닙니다.")
+        if metrics is not None:
+            metrics.record_usage(result.get("usage"))
+        if result.get("error"):
+            raise ValueError("OpenRouter가 오류 응답을 반환했습니다.")
+        try:
+            content = result["choices"][0]["message"]["content"]
+            generated = validate_enrichment(json.loads(content))
+        except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+            raise ValueError("OpenRouter 응답을 해석하지 못했습니다.") from exc
     return generated, {"model": result.get("model", model), "requested_model": model,
                        "temperature": temperature, "prompt_version": PROMPT_VERSION,
                        "generated_at": utc_now(), "usage": result.get("usage")}

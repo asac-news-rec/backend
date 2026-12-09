@@ -1,0 +1,20 @@
+{
+  "name": "naver_collector/article_outcomes",
+  "description": "네이버 수집기에서 회수한 기사 작업 결과 수. inserted/error/duplicate/deferred를 구분하며, 여러 실행의 같은 기사 재시도도 별도 작업 결과로 셉니다.",
+  "filter": "resource.type=\"k8s_container\"\nresource.labels.cluster_name=\"news-rec-gke\"\nresource.labels.namespace_name=\"airflow\"\nresource.labels.container_name=\"base\"\nlog_id(\"stdout\")\njsonPayload.event=\"collector_article\"\njsonPayload.status=(\"inserted\" OR \"error\" OR \"duplicate\" OR \"deferred\")",
+  "metricDescriptor": {
+    "metricKind": "DELTA",
+    "valueType": "INT64",
+    "unit": "1",
+    "labels": [
+      {
+        "key": "status",
+        "valueType": "STRING",
+        "description": "수집기가 정의한 처리 결과"
+      }
+    ]
+  },
+  "labelExtractors": {
+    "status": "EXTRACT(jsonPayload.status)"
+  }
+}
