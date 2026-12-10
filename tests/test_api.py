@@ -126,7 +126,7 @@ def test_feed_returns_503_when_impression_save_fails(
     postgres_client, feed_page_articles, monkeypatch,
 ):
     monkeypatch.setattr(
-        "app.main.save_news_impressions",
+        "app.services.feed.save_news_impressions",
         Mock(side_effect=psycopg.OperationalError("테스트용 로그 저장 실패")),
     )
 
@@ -154,42 +154,6 @@ def test_feed_rejects_invalid_body(reader_client):
     assert reader_client.post("/v1/news/feed").status_code == 422
 
 
-@pytest.fixture
-def ranked_feed_articles(postgres_connection):
-    snapshot_at = datetime(2026, 11, 30, 4, tzinfo=timezone.utc)
-    insert_articles(postgres_connection, [
-        (
-            f"ranked-{i}", f"순위 기사 {i}",
-            "스포츠" if i % 2 else "기술",
-            "축구" if i % 2 else "AI",
-            snapshot_at - timedelta(minutes=i),
-        )
-        for i in range(1, 61)
-    ])
-    article_orders = {
-        "popular": list(range(1, 61)),
-        "likes": list(range(60, 0, -1)),
-        "trending": list(range(2, 61, 2)) + list(range(1, 61, 2)),
-    }
-    with postgres_connection.cursor() as cur:
-        cur.execute(
-            "INSERT INTO public.news_ranking_snapshots(snapshot_at) VALUES (%s)",
-            (snapshot_at,),
-        )
-        for ranking_type, article_ids in article_orders.items():
-            cur.executemany(
-                """
-                INSERT INTO public.news_rankings (
-                    snapshot_at, ranking_type, article_id, rank_position, score
-                )
-                VALUES (%s, %s, %s, %s, %s)
-                """,
-                [
-                    (snapshot_at, ranking_type, f"ranked-{article_id}", rank, 500 - rank)
-                    for rank, article_id in enumerate(article_ids, start=1)
-                ],
-            )
-    return snapshot_at
 
 
 @pytest.mark.parametrize("sort_by, first_article", [

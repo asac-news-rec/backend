@@ -6,7 +6,7 @@ ASAC 뉴스 추천 시스템의 FastAPI 서버입니다. 뉴스 피드와 카테
 
 | 위치 | 역할 |
 | --- | --- |
-| [`app/`](app/) | FastAPI 라우트, PostgreSQL 연결·쿼리, 추천 API 연동(`recommendation.py`) |
+| [`app/`](app/) | Router·Service·Repository와 추천 Client로 분리한 FastAPI 애플리케이션 |
 | [`compose.yaml`](compose.yaml) | 로컬 PostgreSQL 18·FastAPI 실행 구성 |
 | [`Dockerfile`](Dockerfile) | FastAPI 이미지 빌드 |
 | [`tests/`](tests/) · [`pytest.ini`](pytest.ini) | API 테스트와 PostgreSQL 조회 통합 테스트 |
@@ -14,6 +14,86 @@ ASAC 뉴스 추천 시스템의 FastAPI 서버입니다. 뉴스 피드와 카테
 | [`generate/`](generate/) · [`exports/`](exports/) | 기사·썸네일 생성, 기사 적재, DB 백업과 복원 |
 | [`ranking/`](ranking/README.md) | 뉴스 순위 집계 실행 코드·작업 이미지·DB 테스트 |
 | [`.github/workflows/`](.github/workflows/) | PR 브랜치 이름 검사, 백엔드 CI, Cloud Run CD |
+
+## API 코드 구성
+
+**[현재 코드 / 배포 확인 필요]** API 코드는 같은 FastAPI 애플리케이션 안에서 책임에 따라 나눕니다.
+
+| 위치 | 역할 |
+| --- | --- |
+| [`app/main.py`](app/main.py) | 앱 생성, 라우터·오류 처리기 등록, DB 풀·추적의 시작과 종료 |
+| [`app/routers/`](app/routers/) | HTTP 요청, 인증 정보 전달, 결과 요약·응답 |
+| [`app/schemas/`](app/schemas/) | 기사·피드·커서·분류의 공개 요청·응답 모델 |
+| [`app/auth.py`](app/auth.py) | 독자 쿠키 서명·검증과 인증 의존성 |
+| [`app/services/`](app/services/) | 피드·상세·좋아요·분류·상태 확인 업무 순서와 트랜잭션 범위 |
+| [`app/repository.py`](app/repository.py) | SQL 조회·저장. 연결은 Service에서 전달 |
+| [`app/clients/recommendation.py`](app/clients/recommendation.py) | 추천 HTTP 요청과 외부 응답 검증 |
+| [`app/errors.py`](app/errors.py) · [`app/exception_handlers.py`](app/exception_handlers.py) | HTTP와 독립적인 업무 오류, 기존 상태 코드·메시지로 변환 |
+| [`app/observability.py`](app/observability.py) | 공통 로그·추적·DB·추론 호출 계측 |
+| [`app/feed_cache.py`](app/feed_cache.py) | 최신순 첫 페이지의 공통 데이터를 보관하는 내부 TTL 캐시 |
+
+호출은 `Router → Service → Repository / Client` 순서이며 계층 사이에는 일반 Python 함수를 사용합니다.
+서비스 계층은 새 Cloud Run 서비스가 아닙니다. 배포 진입점은 기존 `app.main:app`을 유지합니다.
+요청·응답 필드, 커서, 쿠키와 반환 기록 저장·커밋 실패 시 응답 정책을 유지합니다.
+Service는 DB 연결 확보·반환과 조회·저장을 조율하고, 추천 HTTP 호출은 DB 연결 확보 전에 끝냅니다.
+최신·인기·좋아요·급상승 첫 페이지는 아래 내부 캐시를 사용하며, 후보·추천 페이지 처리의 백엔드 이관은 아직 적용하지 않았습니다.
+
+구조 변경은 이전 FastAPI 이미지로 롤백합니다. 이 변경에 새 인프라·추가 실행 리소스는 없습니다.
+
+## 피드 첫 페이지 내부 캐시
+
+**[현재 코드 / 배포 확인 필요]** 커서가 없는 `latest`, `popular`, `likes`, `trending` 요청의
+공통 기사 정보와 다음 페이지 유무를 프로세스 메모리에서 재사용합니다.
+`app.main.lifespan()`이 `FeedPageCache`를 한 번 생성하고 앱 종료 시 비웁니다.
+Router는 이 객체를 `app/services/feed.py`에 전달합니다.
+
+| 설정 | 기본값 | 의미 |
+| --- | --- | --- |
+| `FEED_CACHE_ENABLED` | `true` | `false`이면 각 정렬의 기존 기사·좋아요 조인 조회 경로 사용 |
+| `FEED_CACHE_TTL_SECONDS` | `30` | 보관 결과의 유효시간. 양의 유한한 숫자 |
+| `FEED_CACHE_MAX_PAGES` | `128` | 네 정렬·분류·버전을 합한 최대 보관 페이지 수. 양의 정수 |
+
+설정은 앱 시작 시 읽고 검증합니다. 변경을 반영하려면 앱을 다시 시작해야 합니다.
+캐시 키는 `(sort_by, snapshot_at, category, subcategory, 20)`입니다.
+최신순의 `snapshot_at`은 `None`이며 세 순위는 선택한 집계 버전입니다.
+정렬·분류·버전이 다르면 별도 항목이고 사용자 ID는 포함하지 않습니다.
+본문·이미지 파일, 독자별 좋아요, 노출 ID와 응답 ID는 보관하지 않습니다.
+
+1. 순위 첫 페이지는 `fetch_latest_ranking_snapshot()`으로 최신 집계 시각을 매번 확인합니다.
+   버전 조회용 DB 연결을 반환한 뒤 캐시를 확인하므로 캐시 대기 중 연결을 보유하지 않습니다.
+2. 미적중이면 최신순은 `fetch_public_news()`, 세 순위는 `fetch_public_ranked_news()`로 공통 정보를 조회합니다.
+   최대 20건과 다음 페이지 유무를 보관하며 순위 행에는 버전·저장된 순번도 보존합니다.
+3. 캐시 결과를 복사하고 `fetch_article_like_states()`로 기사 존재 여부와 독자별 좋아요를 일괄 확인합니다.
+4. 삭제된 기사를 확인하면 해당 항목을 무효화하고 기존 조회로 다시 읽습니다. 순위는 선택한 버전을 유지합니다.
+5. 매 요청의 노출 ID·응답 ID·시각·표시 순서·커서를 구성하고, 반환 기록 저장·커밋 성공 후 응답합니다.
+   실패 시 503이며 다른 독자의 상태로 대체하지 않습니다. 집계 점수는 추천 점수로 저장하지 않습니다.
+
+새 순위 집계가 나오면 TTL이 남아 있어도 새 버전의 키를 사용합니다. 새 버전의 결과가 비었으면
+빈 목록을 반환하고 과거 캐시로 대체하지 않습니다. 집계 버전이 전혀 없으면 첫 페이지는 기존처럼 503입니다.
+다음 페이지는 캐시를 사용하지 않고 커서의 `snapshot_at`과 `rank_position`으로 조회합니다.
+이후 새 집계가 나와도 해당 커서는 이전 버전을 유지하며, 버전이 삭제되면 기존처럼 410입니다.
+
+`cachetools.TTLCache`에 조건 변수로 접근을 동기화합니다. 같은 키의 동시 미적중은
+공통 조회 결과를 기다려 재사용하고, 다른 키의 DB 조회를 캐시 잠금으로 막지 않습니다.
+보관·반환 시 데이터를 복사해 좋아요·노출 정보·중첩 값이 다른 요청에 섞이지 않도록 합니다.
+조회·커밋이 실패한 결과는 보관하지 않으며 빈 목록은 정상 결과로 보관합니다.
+
+`cache.lookup.completed` 로그에 `cache=feed_first_page`, `sort_by`, `hit`, `duration_ms`를 남깁니다.
+동시 요청이 다른 요청의 조회 완료를 기다려 재사용한 경우도 적중입니다.
+이 시간은 캐시 조회·대기와 미적중 시 공통 DB 조회를 포함하며, 그 전에 실행하는
+최신 집계 버전 조회는 별도 DB 호출 시간에 포함됩니다. 순수 메모리 조회 시간으로 해석하지 않습니다.
+원문 캐시 키와 독자 ID는 이 로그에 포함하지 않습니다. 삭제된 기사로 무효화할 때는
+`cache.invalidated`, `reason=article_missing`, `sort_by`를 남깁니다.
+
+캐시는 worker·인스턴스마다 별개이며 재시작하면 사라집니다. 기사 추가·수정은 TTL 동안 이전 데이터로
+반환될 수 있습니다. 별도로 실행되는 기사 적재기에서 API 메모리를 직접 비우지는 않습니다.
+최대 페이지 수는 메모리 바이트 한도가 아니므로 메모리 사용량도 확인해야 합니다.
+캐시 적중 시에도 순위의 최신 버전 조회, 개인별 상태 조회, 반환 기록 저장은 DB를 사용합니다.
+미적중 시에는 버전·공통 목록·개인별 조회가 나뉘어 DB 왕복이 추가됩니다.
+응답 시간과 작업별 DB 시간·정렬별 적중률로 효과를 판단합니다.
+
+추천순은 기존 추천 서버의 목록 보관·페이지 계약을 유지합니다. 캐시를 끄고 재시작하면
+기존 DB 조회 경로로 복귀할 수 있으며, DB 스키마 변경이나 외부 캐시 리소스는 없습니다.
 
 ## 로컬 실행
 
@@ -35,20 +115,13 @@ docker compose ps
 | API 상태와 DB 접속 확인 | <http://127.0.0.1:8000/health> |
 | 로컬 PostgreSQL | `127.0.0.1:5433` · 기본 DB `newsdb`, 사용자 `recommend` |
 
-`DB_POOL_MAX_SIZE`는 FastAPI 프로세스당 최대 PostgreSQL 연결 수입니다.
-로컬에서는 `.env`에서 조정하며 기본값은 `4`입니다. 현재는 개선 전 기준 측정을 위해
-`app/db.py`의 `min_size=0`으로 시작 시 DB 연결을 미리 만들지 않습니다.
-`pool.wait(timeout=10.0)`는 유지하지만 최소 연결 수가 0이므로 즉시 반환합니다.
-실제 연결 생성은 첫 DB 사용 요청에서 발생하며, 이후 요청은 연결을 재사용합니다.
-추가 연결이 필요하면 기존 최대 크기까지 늘어납니다.
-실행 중 연결을 3초 안에 얻지 못한 요청은 HTTP 503을 받습니다.
+`DB_POOL_MAX_SIZE`는 FastAPI 프로세스당 최대 PostgreSQL 연결 수이며 기본값은 `4`입니다.
+`app/db.py`는 `min_size=1`로 시작하고 기존 `pool.wait(timeout=10.0)`로 연결 한 개가
+준비된 뒤 요청을 받습니다. 10초 안에 준비하지 못하면 시작을 실패 처리하고 풀을 닫습니다.
+요청 중 추가 연결이 필요하면 기존 최대 크기까지 늘어나며, 확보 제한 3초를 넘기면 HTTP 503을 반환합니다.
 
-기준 측정 후에는 `min_size=1`로 바꿔 같은 조건에서 다시 측정합니다. 이때는
-`pool.wait(timeout=10.0)`가 연결 한 개의 준비를 기다리며, 10초 안에 준비하지 못하면
-앱 시작을 실패 처리하고 풀을 닫습니다. 비교할 때는 Cloud Run 최소 인스턴스 수·CPU 설정,
-DB 풀 상한·조회 조건·새 프로세스 시작 횟수와 요청 수를 동일하게 유지합니다.
-첫 DB 사용 요청과 반복 요청을 분리하고, 연결 확보 시간뿐 아니라 WAS 시작 시간과
-클라이언트 대기 시간도 함께 기록합니다.
+최초 접속 비용은 WAS 시작 단계로 이동하므로, DB 연결 확보 시간과 WAS 시작/클라이언트
+응답시간을 함께 비교합니다. 변경 전 기준을 재현하려면 `min_size=0`으로 되돌립니다.
 
 로컬에서는 FastAPI의 8000번 포트에 직접 요청합니다(`POST /v1/news/feed`). Cloud Run의 기존 Nginx를 거치는 외부 경로는 `POST /api/v1/news/feed`입니다.
 이전 Nginx 구성은 [삭제 전 커밋의 파일](https://github.com/asac-news-rec/backend/tree/54317e07df0dc8076c2949f8d66d0368bbdd4af6/nginx)에서 확인합니다.
@@ -132,17 +205,16 @@ stdout 기록 실패는 일반적인 출력 실패 알림만 stderr에 남기며
 | 사건 | 기록하는 내용 |
 | --- | --- |
 | `startup.started` | ASGI lifespan 초기화 시작 시각 |
-| `db.pool.ready` | DB 풀 초기화의 시작/완료 시각과 `duration_ms`. `min_size=0`은 실제 접속을 포함하지 않고, `1`은 연결 한 개 준비를 포함 |
+| `db.pool.ready` | DB 풀 초기화의 시작/완료 시각과 `duration_ms`. 현재 `min_size=1`이므로 실제 DB 연결 한 개의 준비를 포함 |
 | `startup.completed` | ASGI 초기화 시작부터 준비 완료까지의 `duration_ms`, `timing.total_ms`, `timing.db_pool_init_ms` |
 
 풀 초기화 실패는 `db.pool.failed`와 `startup.failed`에 경과 시간·예외 클래스명을 남기고
-시작을 중단합니다. `min_size=0`에서는 시작 시 실제 DB 접속 여부를 확인하지 않으므로
-접속 오류는 첫 연결 확보 때 드러날 수 있습니다. 추적 설정 실패는 `startup.failed`의 `stage=tracing`으로 구분합니다.
+시작을 중단합니다. 현재는 실제 DB 연결 한 개를 준비하므로 시작 단계에서 접속 실패를 확인합니다. 추적 설정 실패는 `startup.failed`의 `stage=tracing`으로 구분합니다.
 실패 이벤트에는 비밀번호·접속 문자열·예외 메시지를 넣지 않습니다.
 WAS 시작 시간의 측정 범위는 **ASGI lifespan 초기화 시작부터 요청 수락 준비 직전**입니다.
 컨테이너 기동·Python 모듈 import·Cloud Run의 인스턴스 대기는 포함하지 않으며,
 Cloud Run의 자동 기동 지표와 별도로 비교합니다. DB 풀 초기화 시간은 WAS 초기화 시간에 포함됩니다.
-현재 `min_size=0`의 `timing.db_pool_init_ms`는 풀 객체 준비 시간이며 실제 DB 접속 시간은 아닙니다.
+현재 `min_size=1`의 `timing.db_pool_init_ms`에는 DB 연결 한 개의 실제 접속 준비가 포함됩니다.
 시작 단계의 연결 준비는 HTTP 요청의 `timing.db_ms`·`db_pool_wait_ms`에 합산하지 않습니다.
 Log Explorer에서 `jsonPayload.event="startup.completed"`로 완료 로그를 조회하고,
 `jsonPayload.startup_id`로 해당 시작의 로그를 함께 찾을 수 있습니다.
@@ -427,9 +499,11 @@ API 롤백 시 이전 백엔드 이미지로 되돌리고 프론트는 `latest`�
 
 ### 추천 API 연동
 
-[현재 코드 / 운영 연결 검증 필요] `news_feed()`는 `recommended` 요청을
-[`app/recommendation.py`](app/recommendation.py)의 `build_recommended_feed_response()`로
-분기합니다. 나머지 정렬은 기존 `build_feed_response()`로 조회합니다.
+[현재 코드 / 운영 연결 검증 필요] Router의 `news_feed()`는
+[`app/services/feed.py`](app/services/feed.py)의 `get_feed()`를 호출합니다.
+Service는 `recommended`를 `build_recommended_feed_response()`로, 나머지 정렬을
+`build_feed_response()`로 분기합니다. 추천 HTTP 호출·응답 검증은
+[`app/clients/recommendation.py`](app/clients/recommendation.py)가 담당합니다.
 추천 서버에는 쿠키에서 확인한 `reader_id`, 분류 조건, `size=20`, 피드 반환 ID(B)를 담은
 기존 본문 필드 `request_id`와 다음 페이지용 문자열 `cursor`를 전달합니다.
 운영 요청 ID(A)는 `X-Request-ID` 헤더로 별도 전달하며 기존 추적 헤더도 유지합니다.
@@ -525,6 +599,14 @@ git diff --check
 기사 INSERT는 `tests/helpers.py`의 일반 함수 `insert_articles(conn, rows)`를
 명시적으로 import해 호출합니다. `tests/conftest.py`는 DB 연결과 공용 테스트 준비를
 관리하며, 기사 준비 코드가 연결과 기사 목록을 이 함수에 직접 전달합니다.
+DB 대체는 `app.services`의 연결 함수에, 추천 HTTP 대체는 `app.clients.recommendation`에 적용합니다.
+`tests/test_feed_service.py`는 HTTP 없이 커서 검증, 추천 순서·기록 메타데이터, 저장 실패의 업무 오류를 확인합니다.
+기존 계약 테스트는 `FEED_CACHE_ENABLED=false`로 이전 조회 경로를 유지합니다.
+`tests/test_feed_cache.py`는 TTL·크기 제한·복사·동시 요청·설정을 검증하고,
+`tests/test_feed_cache_api.py`는 캐시를 켜서 독자별 상태·노출 기록·페이지·오류를 확인합니다.
+`POSTGRES_TEST_DSN`이 있으면 같은 파일에서 실제 SQL 일치·만료·좋아요 변경·기사 삭제·기록 롤백도 확인합니다.
+`tests/test_feed_cache_ranked.py`는 인기·좋아요·급상승의 공통 SQL 일치·개인 상태·집계 버전 전환·빈 순위·커서 만료·분류 필터를 확인합니다.
+캐시 클라이언트와 순위 데이터 fixture는 `tests/conftest.py`에서 공유합니다.
 `tests/test_api.py`는 v1 피드 응답과 DB의 반환 로그가 일치하는지 확인합니다.
 로그 저장 실패 시 503을 반환하는 검사는 저장 함수만 오류를 내도록 임시 교체합니다.
 `tests/test_db_pool.py`는 테스트용 임시 PostgreSQL에서 연결 재사용, 풀 고갈과 반환 후 복구,
@@ -532,7 +614,7 @@ git diff --check
 
 로컬에서 PostgreSQL 통합 테스트를 실행하려면 테스트용 임시 PostgreSQL의 접속 문자열을 `POSTGRES_TEST_DSN`으로 지정합니다. 지정하지 않으면 PostgreSQL을 사용하는 테스트를 건너뜁니다.
 
-[백엔드 CI](.github/workflows/ci.yml)는 PR과 `main` 푸시에서 테스트 전용 PostgreSQL 18을 시작하고 `pytest`를 실행합니다. PR에서는 FastAPI 이미지 하나를 빌드해 [스모크 테스트](.github/scripts/smoke-containers.sh)를 실행합니다. 스크립트는 검사 전용 PostgreSQL 18과 네트워크를 준비해 WAS를 시작하고, 8000번 포트에서 `/openapi.json`의 HTTP 200과 `POST /v1/news/feed` 정의를 확인합니다. `min_size=0`에서는 이 검사만으로 실제 DB 연결 성공을 확인한 것은 아닙니다. 종료 시 WAS·DB 컨테이너, 검사 DB의 임시 볼륨·네트워크·파일을 정리합니다. 운영 DB는 사용하지 않으며 Nginx·화면 파일·뉴스 데이터 조회는 이 스크립트의 검사 대상이 아닙니다.
+[백엔드 CI](.github/workflows/ci.yml)는 PR과 `main` 푸시에서 테스트 전용 PostgreSQL 18을 시작하고 `pytest`를 실행합니다. PR에서는 FastAPI 이미지 하나를 빌드해 [스모크 테스트](.github/scripts/smoke-containers.sh)를 실행합니다. 스크립트는 검사 전용 PostgreSQL 18과 네트워크를 준비해 WAS를 시작하고, 8000번 포트에서 `/openapi.json`의 HTTP 200과 `POST /v1/news/feed` 정의를 확인합니다. `min_size=1`에서는 시작 준비에 DB 연결 한 개의 확보가 포함됩니다. 종료 시 WAS·DB 컨테이너, 검사 DB의 임시 볼륨·네트워크·파일을 정리합니다. 운영 DB는 사용하지 않으며 Nginx·화면 파일·뉴스 데이터 조회는 이 스크립트의 검사 대상이 아닙니다.
 
 [순위 집계 CI](.github/workflows/ranking_ci.yml)는 PR과 `main` 푸시에서 전용 이미지를
 빌드하고 임시 PostgreSQL 16으로 SQL·저장·재시도·롤백과 실제 컨테이너 실행을 검증합니다.
@@ -614,8 +696,8 @@ Cloud Run 설정이 갱신되지는 않습니다. 해당 설정 변경은 인프
 [Secret 안내](https://docs.cloud.google.com/run/docs/configuring/services/secrets)를 참고합니다.
 
 Cloud Run의 DB 연결 수는 인스턴스 수와 프로세스당 풀 상한에 따라 늘어납니다.
-현재 `min_size=0`에서는 첫 DB 사용 요청 때 연결을 만들며, 이후 기존 `DB_POOL_MAX_SIZE`까지 사용합니다.
-비교 측정에서 `min_size=1`로 바꾸면 프로세스 시작 시 연결 한 개를 준비합니다.
+현재 `min_size=1`에서는 프로세스 시작 시 연결 한 개를 준비하며, 이후 기존 `DB_POOL_MAX_SIZE`까지 사용합니다.
+변경 전 기준을 재현하거나 롤백할 때는 최소 연결 수를 `0`으로 되돌립니다.
 이 변경은 연결 준비 비용을 요청 전으로 옮기므로 최소 인스턴스가 0인 Cloud Run의
 새 인스턴스 기동 대기까지 없애지는 않습니다.
 기사 적재와 관리 접속도 포함해 Cloud SQL 연결 한도에 여유가 있도록 풀 상한을 정합니다.
@@ -686,8 +768,8 @@ Nginx는 `/api/` 접두사만 제거하므로 프론트에서 사용하는 주�
 상태 확인 `/health`와 API 문서 `/docs`·`/openapi.json`은 버전 접두사를 붙이지 않습니다.
 피드는 `POST /v1/news/feed`만 제공하며, 버전 없는 `POST /news/feed`는 제거했습니다.
 프론트는 외부 경로 `/api/v1/news/feed`를 사용해야 합니다.
-익명 독자·상세·좋아요·카테고리의 버전 없는 호환 경로는 현재 `app`에 직접 등록되어
-있으며, `include_in_schema=False`로 OpenAPI에는 v1 업무 경로만 표시합니다.
+익명 독자·상세·좋아요·카테고리의 버전 없는 호환 경로는 각 Router의 `legacy_router`를
+기존 `app`에 등록하며, `include_in_schema=False`로 OpenAPI에는 v1 업무 경로만 표시합니다.
 쿠키 이름과 인증 방식은 유지합니다.
 v2에서 호환되지 않는 변경을 도입할 때는 별도 라우터·모델을 정의해 `/v2`에 연결합니다.
 이번 변경은 로컬 코드 변경이며 실제 서비스 배포는 수행하지 않았습니다.
@@ -711,3 +793,50 @@ v2에서 호환되지 않는 변경을 도입할 때는 별도 라우터·모델
 
 직접 집계하는 기존 `fetch_liked_news()`는 남아 있지만 피드 API에서는 사용하지 않습니다.
 요청·커서 형식과 운영 준비 사항은 [페이지 조회 안내](#뉴스-피드-페이지-조회)를 따릅니다.
+
+### 조회/반환 기록 저장의 연결 재사용
+
+피드 서비스는 조회와 impression 저장에 같은 DB 연결을 사용하고 저장/커밋을 완료한
+뒤 응답합니다. SQL 문과 응답/저장 형식은 유지합니다. 저장 실패는 기존처럼 HTTP 503이며,
+공유 트랜잭션은 롤백하고 연결을 반환합니다.
+
+| 최신순 정상 경로 | 요청당 연결 확보 횟수 |
+| --- | --- |
+| 캐시 미사용, 다음 페이지 포함 | 1회, 기사 조회부터 impression 저장까지 공유 |
+| 캐시 적중 | 1회, 개인별 좋아요 조회부터 impression 저장까지 공유 |
+| 캐시 미적중 | 2회, 공통 기사 목록 로딩 1회와 개인별 조회/저장 1회 |
+
+공통 캐시 로딩 대기가 끝난 뒤 개인별 처리용 연결을 확보합니다. 캐시 누락 기사로
+원본을 재조회할 때도 확보한 개인별 연결을 재사용합니다. 순위 첫 페이지의 최신
+스냅샷 확인은 기존대로 별도 호출입니다.
+
+이 변경은 실행 중인 연결의 검사/교체 지연까지 제거한다고 보장하지 않습니다.
+DB 풀 상한과 연결 확인 정책, Cloud Run 최소 인스턴스 설정은 변경하지 않습니다.
+
+### 기사 목록/좋아요 조회의 세부 계측
+
+최신순의 `fetch_news`, `fetch_public_news`, `fetch_article_like_states` 호출은 기존
+DB 호출 로그에 더해 `db.query.completed`를 기록합니다. 실패는 `db.query.failed`로
+기록하며 기존 예외 처리를 유지합니다.
+
+| 필드 | 측정 범위 |
+| --- | --- |
+| `operation` | 기사+좋아요 통합 조회 / 공통 기사 조회 / 개인별 좋아요 조회의 함수명 |
+| `execute_ms` | SQL 전달부터 결과 수신/버퍼 준비까지 WAS에서 관측한 호출 시간 |
+| `fetch_ms` | 받은 결과를 Python 행 객체로 읽는 시간 |
+| `duration_ms` | 위 두 구간의 합계, DB 연결 확보와 커밋은 제외 |
+| `row_count` | 읽은 행 수, 기사 목록은 다음 페이지 판정용 21번째 행을 포함할 수 있음 |
+
+이 세부 시간은 기존 `db_ms`에 포함된 하위 구간이므로 별도로 더하지 않습니다.
+`execute_ms`는 DB 서버만의 순수 SQL 실행시간이 아닙니다. 검색/정렬/좋아요 결합의
+내부 비용은 별도 실행계획으로 확인합니다. 원본 SQL, SQL 인자와 독자 ID는 새 로그에
+출력하지 않습니다.
+
+기존 `cache.lookup.completed`의 `hit`와 요청별 `request_id`를 연결해 캐시 적중/
+미적중을 나눕니다. 미적중의 캐시 조회시간에는 공통 기사 DB 조회가 포함되므로 DB
+시간과 중복 합산하지 않습니다. 이전 통합 조회는 좋아요 시간을 분리한 값으로
+표시하지 않습니다.
+
+추가 로그는 새 코드 배포 후부터 쌓입니다. 대시보드 시간 범위를 따르는 SQL 차트로
+집계하며 원복은 새 계측 호출과 관련 차트만 제거합니다. 이번 계측은 SQL과 반환/저장
+계약을 바꾸지 않으며 로그량은 계측 대상 조회당 성공/실패 이벤트 1개가 추가됩니다.

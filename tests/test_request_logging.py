@@ -14,7 +14,9 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from app import main, recommendation, observability
+from app import main, observability
+from app.clients import recommendation
+from app.services import feed
 
 
 def log_records(capture):
@@ -25,7 +27,7 @@ def log_records(capture):
 def logged_api(client, capsys):
     assert client.post("/v1/user/anonymous").status_code == 200
     capsys.readouterr()
-    return main, client, capsys
+    return feed, client, capsys
 
 
 def test_health_db_events_keep_request_and_call_ids(logged_api, fake_db):
@@ -78,7 +80,7 @@ def test_db_failure_preserves_503_without_logging_exception_text(logged_api, fak
 @pytest.mark.parametrize("sort_by,operation", [
     ("latest", "fetch_news"), ("popular", "fetch_ranked_news"),
 ])
-def test_feed_separates_read_and_write_calls(logged_api, fake_db, monkeypatch, sort_by, operation):
+def test_feed_shares_connection_between_read_and_write_calls(logged_api, fake_db, monkeypatch, sort_by, operation):
     module, client, producer = logged_api
     if sort_by == "popular":
         monkeypatch.setattr(module, "fetch_ranked_news", lambda *args, **kwargs: ([], False))
@@ -88,16 +90,25 @@ def test_feed_separates_read_and_write_calls(logged_api, fake_db, monkeypatch, s
     response = client.post("/v1/news/feed", json={"sort_by": sort_by})
 
     assert response.status_code == 200
-    external = [record for record in log_records(producer) if record["event"].startswith("db.")]
+    records = log_records(producer)
+    external = [record for record in records if record["event"] in {
+        "db.request.started", "db.response.received", "db.call.failed",
+    }]
     assert [record["operation"] for record in external] == [
         "acquire_connection", "acquire_connection", operation, operation,
-        "commit_and_release", "commit_and_release", "acquire_connection", "acquire_connection",
         "save_news_impressions", "save_news_impressions", "commit_and_release", "commit_and_release",
     ]
+    if sort_by == "latest":
+        query = next(record for record in records if record["event"] == "db.query.completed")
+        assert query["operation"] == "fetch_news"
+        assert query["execute_ms"] >= 0
+        assert query["fetch_ms"] >= 0
+        assert query["duration_ms"] == pytest.approx(query["execute_ms"] + query["fetch_ms"])
+        assert query["row_count"] == 0
     assert external[0]["call_id"] == external[1]["call_id"]
     assert external[2]["call_id"] == external[3]["call_id"]
     assert external[0]["call_id"] != external[2]["call_id"]
-    assert external[8]["call_id"] == external[9]["call_id"]
+    assert external[4]["call_id"] == external[5]["call_id"]
 
 
 def test_recommendation_and_its_db_calls_use_http_request_log_id(logged_api, monkeypatch):
@@ -117,8 +128,8 @@ def test_recommendation_and_its_db_calls_use_http_request_log_id(logged_api, mon
         "author": None, "publisher": None, "language": "ko", "is_synthetic": True,
         "url": None, "image_url": None, "image_caption": None, "is_liked": False,
     }
-    monkeypatch.setattr(recommendation, "fetch_news_by_ids", lambda *args: [article])
-    monkeypatch.setattr(recommendation, "save_news_impressions", Mock())
+    monkeypatch.setattr(feed, "fetch_news_by_ids", lambda *args: [article])
+    monkeypatch.setattr(feed, "save_news_impressions", Mock())
     response = client.post(
         "/v1/news/feed", json={"sort_by": "recommended"},
         headers={"X-Request-ID": "outer-request"},
@@ -396,7 +407,7 @@ def test_latest_feed_terminal_timing_sums_db_calls(logged_api, monkeypatch):
     completed = records[-1]
     timing = completed["timing"]
     db_calls = [r for r in records if r["event"] == "db.response.received"]
-    assert timing["db_calls"] == len(db_calls) == 6
+    assert timing["db_calls"] == len(db_calls) == 4
     assert timing["db_ms"] == round(sum(r["duration_ms"] for r in db_calls), 1)
     assert timing["db_ms"] > 0
     assert timing["total_ms"] == round(completed["duration_ms"], 1)
@@ -454,7 +465,7 @@ def test_pool_wait_timing_matches_all_connection_acquisitions(logged_api, monkey
     assert client.post("/v1/news/feed", json={}).status_code == 200
     records = log_records(capture)
     acquired = [r for r in records if r["event"] == "db.response.received" and r["operation"] == "acquire_connection"]
-    assert len(acquired) == 2
+    assert len(acquired) == 1
     timing = records[-1]["timing"]
     assert timing["db_pool_wait_ms"] == round(sum(r["duration_ms"] for r in acquired), 1)
     assert timing["db_ms"] >= timing["db_pool_wait_ms"] > 0

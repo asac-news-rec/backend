@@ -1,6 +1,6 @@
 # 에이전트 프로젝트 참조
 
-> Last Updated: 2026-12-02
+> Last Updated: 2026-12-10
 
 백엔드 저장소의 구조, 파일별 책임과 팀 소유권을 설명합니다.
 상태 표기(**[현재]** / **[계획]** / **[미정]**)는 [AGENTS.md](../../AGENTS.md)를 따릅니다.
@@ -9,10 +9,15 @@
 
 | 경로 | 역할 |
 | --- | --- |
-| `app/main.py` | FastAPI 라우트와 요청·응답 처리 |
+| `app/main.py` | FastAPI 앱 구성, 라우터·오류 처리기 등록과 공통 자원 수명 관리 |
+| `app/routers/`, `app/schemas/` | 기능별 HTTP 요청·응답과 공개 데이터 모델 |
+| `app/auth.py` | 독자 쿠키 검증·서명과 API 인증 의존성 |
+| `app/services/` | 피드·상세·좋아요·분류·상태 확인 업무 순서와 트랜잭션 범위 |
+| `app/errors.py`, `app/exception_handlers.py` | HTTP와 독립적인 업무 오류와 기존 HTTP 응답 변환 |
 | `app/observability.py` | JSON stdout 운영 로그, 요청·DB·추론 호출 span, 선택적 OTLP 내보내기 |
-| `app/recommendation.py` | 추천 서버 호출·응답 검증, 추천 순서대로 기사 정보 결합·반환 기록 저장 |
-| `app/config.py`, `app/db.py` | DB 환경변수와 PostgreSQL 연결 |
+| `app/clients/recommendation.py` | 추천 HTTP 호출·응답 검증. 기사 결합·반환 기록 저장은 `app/services/feed.py` |
+| `app/config.py`, `app/db.py` | DB·추천·캐시 설정 검증과 PostgreSQL 연결 |
+| `app/feed_cache.py` | 네 정렬 첫 페이지의 공통 데이터 TTL·크기·동시 접근·복사 관리 |
 | `app/repository.py` | 피드·카테고리 조회, 좋아요·변경 이력 처리, `news_impressions` 반환 로그 저장 |
 | `logging/` (Git 추적 제외) | 이전 파일 로그 코드와 테스트의 로컬 보관 위치. 현재 API에서 사용하지 않음 |
 | `compose.yaml`, `.env.example` | 로컬 PostgreSQL 18·FastAPI 실행과 환경변수 예시. Nginx 서비스는 주석 처리 |
@@ -27,6 +32,21 @@
 
 위 표는 백엔드 작업본의 파일을 기준으로 합니다. GitHub 반영과 실제 Cloud Run 배포 상태는
 워크플로 실행 기록에서 확인합니다. 루트 `docs/`는 로컬 참고 문서 폴더입니다.
+
+## API 계층 경계 [현재 코드]
+
+- Router는 HTTP 입력·출력과 인증 정보 전달을, Service는 업무 순서와 연결·트랜잭션 범위를 관리합니다.
+- Repository와 Client는 각각 DB와 추론 서버에 접근하며, Service·Repository·Client는 FastAPI에 의존하지 않습니다.
+- 업무 오류는 `exception_handlers.py`에서 기존 상태 코드·메시지로 변환합니다.
+- DB·추천 대체 테스트는 이동한 Service·Client 모듈에 적용합니다. 새 모듈이 `main.py`를 역으로 import하지 않습니다.
+- 배포 진입점은 `app.main:app`입니다. `lifespan()`에서 내부 캐시를 생성·정리하고 `app.state.feed_cache`로 Router에 제공합니다.
+- 캐시는 기본 30초·최대 128페이지(정렬·분류·버전 합계)이며 최신·인기·좋아요·급상승 첫 페이지에 적용합니다. `FEED_CACHE_ENABLED=false` 후 재시작하면 기존 SQL 경로를 사용합니다.
+- 키는 `(sort_by, snapshot_at, category, subcategory, 20)`이며 최신순의 버전은 `None`입니다. 순위는 최신 버전을 DB에서 매번 확인하고 공통 목록만 버전별 캐시로 재사용합니다.
+- 새 집계는 TTL 전에도 새 키로 읽고 빈 집계는 빈 결과로 반환합니다. 집계 없음의 첫 페이지 503, 기존 커서의 버전 고정·삭제 시 410을 유지합니다.
+- 공통 기사만 보관하고 기사 존재 여부·좋아요는 매 요청 일괄 조회합니다. 삭제된 기사를 확인하면 해당 키를 지우고 기존 목록 조회로 복귀합니다.
+- 캐시 적중 시에도 노출 ID 발급·반환 기록 저장·커밋 실패 시 503 정책을 유지합니다. 캐시 원본에 개인별 필드를 추가하지 않습니다.
+- 캐시는 프로세스별로 독립적이며 새로운 기사·기사 수정은 TTL 동안 이전 결과가 반환될 수 있습니다. 캐시 대기 중에는 DB 연결을 미리 확보하지 않습니다.
+- 동시 미적중은 같은 키의 공통 조회를 합치고, 다른 키의 로더는 캐시 잠금 밖에서 실행합니다. 실패한 결과는 보관하지 않습니다.
 
 ## 팀 소유권
 
@@ -54,8 +74,8 @@
   신규 서비스 구성이나 해당 설정 변경은 인프라 담당자와 별도로 진행합니다.
 - 기사·이미지 생성과 기사 적재는 `generate/`에서 진행합니다. API는 PostgreSQL에 저장된
   기사와 `image_url`을 조회합니다.
-- 추천순은 `app/recommendation.py`가 `POST /v1/recommend`를 호출하고, 받은 문자열
-  커서·position을 유지합니다. 후보·정렬·페이지 처리는 추천 서버가 담당합니다.
+- 추천순은 `app/services/feed.py`가 `app/clients/recommendation.py`를 통해
+  `POST /v1/recommend`를 호출하고, 받은 문자열 커서·position을 유지합니다. 후보·정렬·페이지 처리는 추천 서버가 담당합니다.
   기본 주소는 `http://10.10.0.220:8080`이며 별도 설정 없이 사용합니다. 주소·제한 시간을
   바꿀 때만 `RECOMMEND_API_BASE_URL`·`RECOMMEND_API_TIMEOUT_SECONDS`로 덮어씁니다.
   운영 Cloud Run에서의 실제 연결은 별도 검증이 필요합니다.

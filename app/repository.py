@@ -1,10 +1,10 @@
 import psycopg
-from fastapi import FastAPI,HTTPException
-from .db import connect
 import json
 from datetime import datetime
 from uuid import uuid7
 from typing import Literal
+
+from .observability import fetch_query_rows
 
 def fetch_news(
     conn,
@@ -22,7 +22,7 @@ def fetch_news(
         params.extend(after)
 
     with conn.cursor() as cur:
-        cur.execute(f"""
+        rows = fetch_query_rows(cur, f"""
             SELECT
                 a.id AS article_id,
                 a.title,
@@ -49,8 +49,7 @@ def fetch_news(
                 {cursor_condition}
             ORDER BY a.published_at DESC, a.id DESC
             LIMIT 21
-        """, params)
-        rows = cur.fetchall()
+        """, params, operation="fetch_news")
 
     # 21번째 기사는 다음 페이지가 있는지 확인하는 데 사용한다.
     return rows[:20], len(rows) > 20
@@ -495,4 +494,110 @@ def fetch_ranked_news(
     items = [row for row in rows if row["article_id"] is not None]
 
     # 21번째 기사는 다음 페이지 유무 확인에만 사용합니다.
+    return items[:20], len(items) > 20
+
+
+def check_database(conn) -> dict:
+    """기존 상태 확인 쿼리를 실행합니다."""
+    return conn.execute("SELECT 1 AS ok").fetchone()
+
+
+def fetch_public_news(
+    conn, category: str | None = None, subcategory: str | None = None,
+) -> tuple[list[dict], bool]:
+    """최신순 첫 페이지의 공통 기사 정보만 읽습니다. 개인별 상태·노출 정보는 제외합니다."""
+    with conn.cursor() as cur:
+        rows = fetch_query_rows(
+            cur,
+            """
+            SELECT
+                a.id AS article_id, a.title, a.subtitle, a.summary, a.tags,
+                a.category, a.subcategory, a.published_at, a.author, a.publisher,
+                a.language, a.is_synthetic, a.url, a.image_url, a.image_caption
+            FROM public.news_articles AS a
+            WHERE (%s::text IS NULL OR a.category = %s)
+                AND (%s::text IS NULL OR a.subcategory = %s)
+            ORDER BY a.published_at DESC, a.id DESC
+            LIMIT 21
+            """,
+            (category, category, subcategory, subcategory),
+            operation="fetch_public_news",
+        )
+    return rows[:20], len(rows) > 20
+
+
+def fetch_article_like_states(conn, reader_id: str, article_ids: list[str]) -> dict[str, bool]:
+    """존재하는 기사들의 독자별 좋아요 상태를 한 번에 읽습니다."""
+    if not article_ids:
+        return {}
+    with conn.cursor() as cur:
+        rows = fetch_query_rows(
+            cur,
+            """
+            SELECT a.id AS article_id, (l.reader_id IS NOT NULL) AS is_liked
+            FROM public.news_articles AS a
+            LEFT JOIN public.article_likes AS l
+                ON l.article_id = a.id AND l.reader_id = %s
+            WHERE a.id = ANY(%s::text[])
+            """,
+            (reader_id, article_ids),
+            operation="fetch_article_like_states",
+        )
+        return {row["article_id"]: row["is_liked"] for row in rows}
+
+
+def fetch_latest_ranking_snapshot(conn) -> datetime:
+    """최신 집계 버전을 조회합니다. 없으면 기존 첫 페이지 정책대로 실패합니다."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT snapshot_at FROM public.news_ranking_snapshots
+            ORDER BY snapshot_at DESC LIMIT 1
+            """
+        )
+        row = cur.fetchone()
+    if row is None:
+        raise LookupError("사용할 수 있는 집계 버전이 없습니다.")
+    return row["snapshot_at"]
+
+
+def fetch_public_ranked_news(
+    conn, ranking_type: Literal["popular", "likes", "trending"],
+    category: str | None = None, subcategory: str | None = None, *, snapshot_at: datetime,
+) -> tuple[list[dict], bool]:
+    """지정 버전의 순위 첫 페이지를 독자별 상태 없이 조회합니다."""
+    if ranking_type not in ("popular", "likes", "trending"):
+        raise ValueError("지원하지 않는 순위 종류입니다.")
+    if snapshot_at.utcoffset() is None:
+        raise ValueError("snapshot_at에는 시간대가 필요합니다.")
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            WITH selected_snapshot AS (
+                SELECT snapshot_at FROM public.news_ranking_snapshots
+                WHERE snapshot_at = %s::timestamptz
+            ), ranked_page AS (
+                SELECT
+                    a.id AS article_id, a.title, a.subtitle, a.summary, a.tags,
+                    a.category, a.subcategory, a.published_at, a.author, a.publisher,
+                    a.language, a.is_synthetic, a.url, a.image_url, a.image_caption,
+                    r.rank_position, r.score AS ranking_score
+                FROM public.news_rankings AS r
+                JOIN selected_snapshot AS s ON s.snapshot_at = r.snapshot_at
+                JOIN public.news_articles AS a ON a.id = r.article_id
+                WHERE r.ranking_type = %s AND r.rank_position > 0 AND r.score > 0
+                    AND (%s::text IS NULL OR a.category = %s)
+                    AND (%s::text IS NULL OR a.subcategory = %s)
+                ORDER BY r.rank_position LIMIT 21
+            )
+            SELECT s.snapshot_at, p.* FROM selected_snapshot AS s
+            LEFT JOIN ranked_page AS p ON TRUE
+            ORDER BY p.rank_position
+            """,
+            (snapshot_at, ranking_type, category, category, subcategory, subcategory),
+        )
+        rows = cur.fetchall()
+    if not rows:
+        raise LookupError("조회할 집계 버전이 없거나 만료되었습니다.")
+    items = [row for row in rows if row["article_id"] is not None]
     return items[:20], len(items) > 20

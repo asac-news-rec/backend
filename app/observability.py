@@ -267,6 +267,47 @@ def log_external_call(request_id: str, destination: str, operation: str):
             _accumulate_timing(destination, operation, duration_ms, failed)
 
 
+def fetch_query_rows(cursor, query, params, *, operation: str):
+    """SQL 호출/결과 변환을 관측하되 상위 DB 시간에 중복 합산하지 않습니다."""
+    context = _request_context.get()
+    if context is None:
+        cursor.execute(query, params)
+        return cursor.fetchall()
+
+    request_id = context["request_id"]
+    started_at, started = utc_now(), perf_counter()
+    executed = None
+    phase = "execute"
+    try:
+        cursor.execute(query, params)
+        executed = perf_counter()
+        phase = "fetch"
+        rows = cursor.fetchall()
+        finished = perf_counter()
+    except BaseException as exc:
+        finished = perf_counter()
+        send_log(
+            "db.query.failed", request_id, destination="db",
+            operation=operation, started_at=started_at,
+            duration_ms=(finished - started) * 1000,
+            execute_ms=((executed or finished) - started) * 1000,
+            fetch_ms=(finished - executed) * 1000 if executed is not None else None,
+            failed_phase=phase, error_type=type(exc).__name__,
+            timing_scope="was_client",
+        )
+        raise
+
+    send_log(
+        "db.query.completed", request_id, destination="db",
+        operation=operation, started_at=started_at,
+        duration_ms=(finished - started) * 1000,
+        execute_ms=(executed - started) * 1000,
+        fetch_ms=(finished - executed) * 1000,
+        row_count=len(rows), timing_scope="was_client",
+    )
+    return rows
+
+
 @contextmanager
 def observed_connection(connect, observe):
     """풀 대기/연결 확보와 트랜잭션 종료를 쿼리 호출과 별도로 측정합니다."""

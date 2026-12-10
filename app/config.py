@@ -47,3 +47,23 @@ def get_recommend_api_settings() -> tuple[str, float]:
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("RECOMMEND_API_TIMEOUT_SECONDS는 양의 유한한 숫자여야 합니다.")
     return base_url, timeout
+
+
+def get_feed_cache_settings() -> tuple[bool, float, int]:
+    """내부 피드 캐시의 사용 여부·유효시간·최대 페이지 수를 검증합니다."""
+    raw_enabled = os.environ.get("FEED_CACHE_ENABLED", "true").strip().lower()
+    if raw_enabled not in {"true", "false"}:
+        raise ValueError("FEED_CACHE_ENABLED는 true 또는 false여야 합니다.")
+    try:
+        ttl = float(os.environ.get("FEED_CACHE_TTL_SECONDS", "30"))
+    except ValueError as exc:
+        raise ValueError("FEED_CACHE_TTL_SECONDS는 양의 유한한 숫자여야 합니다.") from exc
+    if not math.isfinite(ttl) or ttl <= 0:
+        raise ValueError("FEED_CACHE_TTL_SECONDS는 양의 유한한 숫자여야 합니다.")
+    try:
+        max_pages = int(os.environ.get("FEED_CACHE_MAX_PAGES", "128"))
+    except ValueError as exc:
+        raise ValueError("FEED_CACHE_MAX_PAGES는 양의 정수여야 합니다.") from exc
+    if max_pages < 1:
+        raise ValueError("FEED_CACHE_MAX_PAGES는 양의 정수여야 합니다.")
+    return raw_enabled == "true", ttl, max_pages
