@@ -10,7 +10,8 @@ import psycopg
 import pytest
 import requests
 
-from app import recommendation
+from app.clients import recommendation
+from app.services import feed
 from app.repository import set_like
 from tests.helpers import insert_articles
 
@@ -192,7 +193,7 @@ def test_empty_recommendation_omits_filters_and_does_not_acquire_db(reader_clien
 def test_transport_failure_returns_503_before_db_access(reader_client, recommend_http, monkeypatch, error):
     recommend_http.side_effect = error
     connect = Mock()
-    monkeypatch.setattr(recommendation, "connect", connect)
+    monkeypatch.setattr(feed, "connect", connect)
     response = reader_client.post("/v1/news/feed", json={"sort_by": "recommended"})
     assert response.status_code == 503
     connect.assert_not_called()
@@ -208,7 +209,7 @@ def test_transport_failure_returns_503_before_db_access(reader_client, recommend
 def test_upstream_errors_do_not_fall_back_to_db_feed(reader_client, recommend_http, monkeypatch, status, payload):
     recommend_http.return_value = http_response(payload, status)
     connect = Mock()
-    monkeypatch.setattr(recommendation, "connect", connect)
+    monkeypatch.setattr(feed, "connect", connect)
     response = reader_client.post("/v1/news/feed", json={"sort_by": "recommended"})
     assert response.status_code == 503
     connect.assert_not_called()
@@ -218,7 +219,7 @@ def test_upstream_errors_do_not_fall_back_to_db_feed(reader_client, recommend_ht
 def test_cursor_errors_return_410_without_restarting_or_using_db(reader_client, recommend_http, monkeypatch, reason):
     recommend_http.return_value = http_response({"error": reason, "field": "body.cursor"}, 400)
     connect = Mock()
-    monkeypatch.setattr(recommendation, "connect", connect)
+    monkeypatch.setattr(feed, "connect", connect)
     response = reader_client.post("/v1/news/feed", json={"sort_by": "recommended", "cursor": "unchanged-cursor"})
     assert response.status_code == 410
     assert recommend_http.call_count == 1
@@ -242,7 +243,7 @@ def test_cursor_errors_return_410_without_restarting_or_using_db(reader_client, 
 def test_invalid_upstream_page_is_rejected_before_cursor_can_skip_articles(reader_client, recommend_http, monkeypatch, payload):
     recommend_http.return_value = http_response(payload)
     connect = Mock()
-    monkeypatch.setattr(recommendation, "connect", connect)
+    monkeypatch.setattr(feed, "connect", connect)
     response = reader_client.post("/v1/news/feed", json={"sort_by": "recommended"})
     assert response.status_code == 503
     connect.assert_not_called()
@@ -308,7 +309,7 @@ def test_commit_failure_does_not_return_success(reader_client, fake_db, recommen
         yield conn
         raise psycopg.OperationalError("test commit failure")
 
-    monkeypatch.setattr(recommendation, "connect", fail_commit)
+    monkeypatch.setattr(feed, "connect", fail_commit)
     assert reader_client.post("/v1/news/feed", json={"sort_by": "recommended"}).status_code == 503
 
 
@@ -364,14 +365,14 @@ def test_impression_failure_rolls_back_real_transaction(
         with postgres_connection.transaction():
             yield postgres_connection
 
-    original = recommendation.save_news_impressions
+    original = feed.save_news_impressions
 
     def fail_after_insert(*args):
         original(*args)
         raise psycopg.OperationalError("test write failure")
 
-    monkeypatch.setattr(recommendation, "connect", transaction)
-    monkeypatch.setattr(recommendation, "save_news_impressions", fail_after_insert)
+    monkeypatch.setattr(feed, "connect", transaction)
+    monkeypatch.setattr(feed, "save_news_impressions", fail_after_insert)
     response = postgres_client.post("/v1/news/feed", json={"sort_by": "recommended"})
     assert response.status_code == 503
     assert postgres_connection.execute("SELECT count(*) AS n FROM public.news_impressions").fetchone()["n"] == 0

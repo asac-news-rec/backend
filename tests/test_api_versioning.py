@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import psycopg
 import pytest
 
-from app import main
+from app.schemas.news import ArticleDetail, FeedItem
 
 
 def test_openapi_lists_versioned_business_routes_only(client):
@@ -41,7 +41,7 @@ def test_unversioned_feed_rejects_post(client, fake_db):
 
 @pytest.mark.parametrize("prefix", ["", "/v1"])
 def test_detail_versions_use_reader_cookie_and_return_article(reader_client, fake_db, prefix):
-    article = {key: None for key in main.ArticleDetail.model_fields}
+    article = {key: None for key in ArticleDetail.model_fields}
     article.update(
         article_id="detail-1", title="상세 기사", paragraphs=["기사 본문"], tags=["검증"],
         category="사회", published_at=datetime(2026, 11, 20, tzinfo=timezone.utc),
@@ -72,7 +72,7 @@ def test_v1_detail_database_error_returns_503(reader_client, fake_db):
 
 
 def test_v1_feed_excludes_body(reader_client, fake_db):
-    article = {key: None for key in main.ArticleDetail.model_fields}
+    article = {key: None for key in ArticleDetail.model_fields}
     article.update(
         article_id="feed-1", title="목록 기사", paragraphs=["상세 전용 본문"], tags=[],
         category="사회", published_at=datetime(2026, 11, 20, tzinfo=timezone.utc),
@@ -83,4 +83,4 @@ def test_v1_feed_excludes_body(reader_client, fake_db):
     assert response.status_code == 200
     assert "paragraphs" not in response.json()["items"][0]
     assert "a.paragraphs," not in connection.executed[0][0]
-    assert "paragraphs" not in main.FeedItem.model_fields
+    assert "paragraphs" not in FeedItem.model_fields

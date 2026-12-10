@@ -4,13 +4,16 @@ import os
 import secrets
 from collections import deque
 from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
 
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from psycopg.rows import dict_row
 
-from app import main, recommendation
+from app import main
+from app.feed_cache import FeedPageCache
+from app.services import categories, feed, health, likes, news
 from generate.load_postgres import ensure_schema
 from tests.helpers import insert_articles
 
@@ -84,8 +87,8 @@ def fake_db(monkeypatch):
             raise state["connect_error"]
         return state["conn"]
 
-    monkeypatch.setattr(main, "connect", fake_connect)
-    monkeypatch.setattr(recommendation, "connect", fake_connect)
+    for service in (categories, feed, health, likes, news):
+        monkeypatch.setattr(service, "connect", fake_connect)
     # 실제 DB를 쓰지 않는 API 검사에서는 시작 시 연결 준비도 대체합니다.
     monkeypatch.setattr(main, "database_pool", nullcontext)
 
@@ -104,6 +107,8 @@ def fake_db(monkeypatch):
 def reader_cookie_settings(monkeypatch):
     monkeypatch.setenv("READER_COOKIE_SECRET", secrets.token_urlsafe(32))
     monkeypatch.setenv("READER_COOKIE_SECURE", "true")
+    # 기존 계약 검사는 원래 DB 경로를 사용하고, 캐시 검사는 명시적으로 활성화합니다.
+    monkeypatch.setenv("FEED_CACHE_ENABLED", "false")
     return "https://testserver"
 
 
@@ -192,11 +197,78 @@ def feed_filter_articles(postgres_connection):
 def postgres_client(postgres_connection, monkeypatch, reader_cookie_settings):
     # API가 아직 커밋하지 않은 테스트 기사를 읽도록 fixture의 연결을 넘긴다.
     # 연결과 트랜잭션의 종료는 postgres_connection이 맡는다.
-    monkeypatch.setattr(main, "connect", lambda: nullcontext(postgres_connection))
-    monkeypatch.setattr(recommendation, "connect", lambda: nullcontext(postgres_connection))
+    for service in (categories, feed, health, likes, news):
+        monkeypatch.setattr(service, "connect", lambda: nullcontext(postgres_connection))
     # 이 fixture는 준비된 연결을 쓰며, 실제 풀은 pooled_client에서 검증합니다.
     monkeypatch.setattr(main, "database_pool", nullcontext)
     with TestClient(main.app, base_url=reader_cookie_settings) as test_client:
         response = test_client.post("/user/anonymous")
         assert response.status_code == 200
         yield test_client
+
+
+@pytest.fixture
+def ranked_feed_articles(postgres_connection):
+    snapshot_at = datetime(2026, 11, 30, 4, tzinfo=timezone.utc)
+    insert_articles(postgres_connection, [
+        (
+            f"ranked-{i}", f"순위 기사 {i}",
+            "스포츠" if i % 2 else "기술",
+            "축구" if i % 2 else "AI",
+            snapshot_at - timedelta(minutes=i),
+        )
+        for i in range(1, 61)
+    ])
+    article_orders = {
+        "popular": list(range(1, 61)),
+        "likes": list(range(60, 0, -1)),
+        "trending": list(range(2, 61, 2)) + list(range(1, 61, 2)),
+    }
+    with postgres_connection.cursor() as cur:
+        cur.execute(
+            "INSERT INTO public.news_ranking_snapshots(snapshot_at) VALUES (%s)",
+            (snapshot_at,),
+        )
+        for ranking_type, article_ids in article_orders.items():
+            cur.executemany(
+                """
+                INSERT INTO public.news_rankings (
+                    snapshot_at, ranking_type, article_id, rank_position, score
+                )
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                [
+                    (snapshot_at, ranking_type, f"ranked-{article_id}", rank, 500 - rank)
+                    for rank, article_id in enumerate(article_ids, start=1)
+                ],
+            )
+    return snapshot_at
+
+
+@pytest.fixture
+def cache_clock(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(
+        main, "FeedPageCache",
+        lambda **settings: FeedPageCache(**settings, timer=lambda: clock[0]),
+    )
+    return clock
+
+
+@pytest.fixture
+def cached_client(fake_db, reader_cookie_settings, cache_clock, monkeypatch):
+    monkeypatch.setenv("FEED_CACHE_ENABLED", "true")
+    with TestClient(main.app, base_url=reader_cookie_settings) as client:
+        client.post("/v1/user/anonymous")
+        yield client
+
+
+@pytest.fixture
+def cached_postgres_client(postgres_connection, reader_cookie_settings, cache_clock, monkeypatch):
+    monkeypatch.setenv("FEED_CACHE_ENABLED", "true")
+    for service in (categories, feed, health, likes, news):
+        monkeypatch.setattr(service, "connect", lambda: nullcontext(postgres_connection))
+    monkeypatch.setattr(main, "database_pool", nullcontext)
+    with TestClient(main.app, base_url=reader_cookie_settings) as client:
+        client.post("/v1/user/anonymous")
+        yield client
