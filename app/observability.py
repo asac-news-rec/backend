@@ -24,6 +24,7 @@ from starlette.datastructures import MutableHeaders
 
 
 _request_context: ContextVar[dict | None] = ContextVar("request_observability", default=None)
+_connection_diagnostics: ContextVar[dict | None] = ContextVar("db_connection_diagnostics", default=None)
 _stdout_lock = Lock()
 _provider: TracerProvider | None = None
 _provider_lock = Lock()
@@ -209,6 +210,79 @@ def _timing_summary(state: dict, total_ms: float) -> dict:
         return summary
 
 
+_preparation_stages = frozenset({
+    "tracing_ready", "request_logged", "route_entered", "body_received",
+    "auth_dispatch", "auth_started", "auth_finished",
+    "validation_started", "validation_finished", "handler_entered",
+    "service_entered", "first_external_call",
+})
+
+
+def mark_preparation(stage: str, *, at: float | None = None, boundary: str | None = None) -> None:
+    """피드 요청의 경계 시각만 기록합니다. 원문·쿠키·독자 정보는 보관하지 않습니다."""
+    context = _request_context.get()
+    if context is None or stage not in _preparation_stages or context.get("preparation") is None:
+        return
+    with context["timing_lock"]:
+        preparation = context.get("preparation")
+        if preparation is None or preparation.get("until") is not None:
+            return
+        elapsed = ((perf_counter() if at is None else at) - preparation["started"]) * 1000
+        preparation["checkpoints"].setdefault(stage, elapsed)
+        if boundary is not None:
+            preparation["until"] = boundary
+
+
+@contextmanager
+def observe_body_validation():
+    """본문 모델 검증을 그대로 호출하고 시작/종료 시각만 남깁니다."""
+    mark_preparation("validation_started")
+    try:
+        yield
+    finally:
+        mark_preparation("validation_finished")
+
+
+def _preparation_summary(state: dict, total_ms: float, terminal: str) -> dict:
+    if state.get("preparation") is None:
+        return {}
+    with state["timing_lock"]:
+        preparation = state.get("preparation")
+        if preparation is None:
+            return {}
+        points = dict(preparation["checkpoints"])
+        until = preparation.get("until")
+        receive_wait_ms = preparation["receive_wait_ms"]
+        body_chunks = preparation["body_chunks"]
+        body_bytes = preparation["body_bytes"]
+    if until is None:
+        points[terminal] = total_ms
+    end_ms = points["first_external_call"] if until is not None else total_ms
+    ordered = sorted(((key, value) for key, value in points.items() if value <= end_ms),
+                     key=lambda item: item[1])
+    intervals = [
+        {"from": left[0], "to": right[0], "duration_ms": round(right[1] - left[1], 3)}
+        for left, right in zip(ordered, ordered[1:])
+    ]
+    measurements = {"body_receive_wait_ms": round(receive_wait_ms, 3)}
+    for field, first, last in (
+        ("tracing_setup_ms", "was_received", "tracing_ready"),
+        ("receipt_logging_ms", "tracing_ready", "request_logged"),
+        ("auth_dispatch_ms", "auth_dispatch", "auth_started"),
+        ("auth_verify_ms", "auth_started", "auth_finished"),
+        ("body_validation_ms", "validation_started", "validation_finished"),
+        ("handler_dispatch_ms", "validation_finished", "handler_entered"),
+    ):
+        if first in points and last in points and points[last] >= points[first]:
+            measurements[field] = round(points[last] - points[first], 3)
+    return {"preparation": {
+        "until": until or terminal, "total_ms": round(end_ms, 3),
+        "checkpoints_ms": {key: round(value, 3) for key, value in ordered},
+        "intervals": intervals, "measurements": measurements,
+        "body_chunks": body_chunks, "body_bytes": body_bytes,
+    }}
+
+
 def _next_request_sequence() -> int:
     global _request_sequence
     with _instance_lock:
@@ -231,6 +305,7 @@ def _instance_summary(request_sequence: int) -> dict:
 def log_external_call(request_id: str, destination: str, operation: str):
     call_id = str(uuid7())
     started_at, started = utc_now(), perf_counter()
+    mark_preparation("first_external_call", at=started, boundary=f"{destination}.{operation}")
     with _tracer().start_as_current_span(
         f"{destination}.{operation}", kind=SpanKind.CLIENT,
         attributes={"request.id": request_id, "call.id": call_id, "operation": operation},
@@ -252,7 +327,9 @@ def log_external_call(request_id: str, destination: str, operation: str):
             send_log(f"{destination}.call.failed", request_id, event_at=failed_at,
                      destination=destination, call_id=call_id, operation=operation,
                      started_at=started_at, failed_at=failed_at,
-                     duration_ms=duration_ms, error_type=type(exc).__name__)
+                     duration_ms=duration_ms, error_type=type(exc).__name__,
+                     **({"connection_acquisition": details["connection_acquisition"]}
+                        if "connection_acquisition" in details else {}))
             raise
         else:
             duration_ms = (perf_counter() - started) * 1000
@@ -309,11 +386,31 @@ def fetch_query_rows(cursor, query, params, *, operation: str):
 
 
 @contextmanager
+def capture_connection_diagnostics(details):
+    """DB 모듈을 역으로 참조하지 않고 기존 호출 로그에 진단 정보를 전달합니다."""
+    captured = {}
+    token = _connection_diagnostics.set(captured)
+    try:
+        yield
+    finally:
+        _connection_diagnostics.reset(token)
+        if details is not None:
+            details.update(captured)
+
+
+def record_connection_acquisition(details: dict) -> None:
+    captured = _connection_diagnostics.get()
+    if captured is not None:
+        captured["connection_acquisition"] = details
+
+
+@contextmanager
 def observed_connection(connect, observe):
     """풀 대기/연결 확보와 트랜잭션 종료를 쿼리 호출과 별도로 측정합니다."""
-    with observe("db", "acquire_connection"):
-        manager = connect()
-        connection = manager.__enter__()
+    with observe("db", "acquire_connection") as details:
+        with capture_connection_diagnostics(details):
+            manager = connect()
+            connection = manager.__enter__()
     try:
         yield connection
     except BaseException:
@@ -408,14 +505,38 @@ class RequestObservabilityMiddleware:
         ready_at = None
         bytes_sent = 0
         method, path = scope["method"], scope["path"]
+        preparation_enabled = method == "POST" and path == "/v1/news/feed"
+        if preparation_enabled:
+            state["preparation"] = {
+                "started": started, "checkpoints": {"was_received": 0.0},
+                "receive_wait_ms": 0.0, "body_chunks": 0, "body_bytes": 0,
+            }
+
+        async def observed_receive():
+            waiting = perf_counter()
+            message = await receive()
+            finished = perf_counter()
+            if message["type"] == "http.request":
+                with state["timing_lock"]:
+                    preparation = state["preparation"]
+                    if preparation.get("until") is None:
+                        preparation["receive_wait_ms"] += (finished - waiting) * 1000
+                        preparation["body_chunks"] += 1
+                        preparation["body_bytes"] += len(message.get("body", b""))
+                if not message.get("more_body", False):
+                    mark_preparation("body_received", at=finished)
+            return message
+
         try:
             with _tracer().start_as_current_span(
                 f"HTTP {method}", context=_parent_context(headers), kind=SpanKind.SERVER,
                 attributes={"http.request.method": method, "request.id": request_id},
                 record_exception=False, set_status_on_exception=False,
             ) as span:
+                mark_preparation("tracing_ready")
                 send_log("request.received", request_id, event_at=received_at, source=peer,
                          method=method, path=path, received_at=received_at, **_proxy_timing(headers, received))
+                mark_preparation("request_logged")
 
                 async def observed_send(message):
                     nonlocal status_code, ready_at, response_complete, bytes_sent
@@ -449,10 +570,11 @@ class RequestObservabilityMiddleware:
                                      received_at=received_at, response_ready_at=ready_at,
                                      response_completed_at=completed_at, duration_ms=total_ms,
                                      response_bytes=bytes_sent, output=state["output"],
-                                     timing=_timing_summary(state, total_ms), instance=_instance_summary(request_sequence))
+                                     timing=_timing_summary(state, total_ms), instance=_instance_summary(request_sequence),
+                                     **_preparation_summary(state, total_ms, "response_completed"))
 
                 try:
-                    await self.app(scope, receive, observed_send)
+                    await self.app(scope, observed_receive if preparation_enabled else receive, observed_send)
                 except BaseException as exc:
                     span.set_status(Status(StatusCode.ERROR))
                     span.set_attribute("error.type", type(exc).__name__)
@@ -461,7 +583,8 @@ class RequestObservabilityMiddleware:
                              status_code=status_code if status_code is not None else 500,
                              duration_ms=total_ms,
                              error_type=type(exc).__name__, response_complete=response_complete,
-                             timing=_timing_summary(state, total_ms), instance=_instance_summary(request_sequence))
+                             timing=_timing_summary(state, total_ms), instance=_instance_summary(request_sequence),
+                             **_preparation_summary(state, total_ms, "request_failed"))
                     raise
                 finally:
                     route = scope.get("route")

@@ -1,15 +1,29 @@
 """뉴스 HTTP 요청·응답과 인증 정보 전달."""
 
-from typing import Annotated
+from collections.abc import Callable, Coroutine
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
+from fastapi.routing import APIRoute
 
 from ..auth import require_reader_id
-from ..observability import send_log, with_output_summary
+from ..observability import mark_preparation, send_log, with_output_summary
 from ..schemas.news import FeedRequest, FeedResponse, NewsDetailResponse
 from ..services import feed as feed_service, likes as likes_service, news as news_service
 
-router = APIRouter()
+
+class FeedPreparationRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        original_handler = super().get_route_handler()
+
+        async def observed_handler(request: Request) -> Response:
+            mark_preparation("route_entered")
+            return await original_handler(request)
+
+        return observed_handler
+
+
+router = APIRouter(route_class=FeedPreparationRoute)
 legacy_router = APIRouter()
 
 
@@ -37,6 +51,7 @@ def news_feed(
     body: FeedRequest,
     reader_id: Annotated[str, Depends(require_reader_id)],
 ):
+    mark_preparation("handler_entered")
     # [추가 4] 검증된 본문의 조회 조건을 기록하며, 커서는 유무만 남깁니다.
     send_log(
         "request.validated", request.state.request_id,

@@ -1,9 +1,13 @@
 """기사·피드·커서의 공개 API 데이터 모델."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, Field, field_serializer
+from pydantic import (
+    AwareDatetime, BaseModel, Field, ModelWrapValidatorHandler, field_serializer, model_validator,
+)
+
+from ..observability import observe_body_validation
 
 
 class ArticleDetail(BaseModel):
@@ -53,6 +57,12 @@ class RankedFeedCursor(BaseModel):
 
 
 class FeedRequest(BaseModel):
+    @model_validator(mode="wrap")
+    @classmethod
+    def observe_validation(cls, value: Any, handler: ModelWrapValidatorHandler[Self]) -> Self:
+        with observe_body_validation():
+            return handler(value)
+
     sort_by: Literal[
         "latest",
         "popular",
