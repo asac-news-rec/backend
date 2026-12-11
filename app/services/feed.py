@@ -13,7 +13,9 @@ from ..clients.recommendation import CallObserver
 from ..db import connect
 from ..errors import InvalidFeedRequest, ResourceExpired, ServiceUnavailable
 from ..feed_cache import FeedPageCache, PAGE_SIZE
-from ..observability import bind_feed_request_id, log_external_call, observed_connection, send_log
+from ..observability import (
+    bind_feed_request_id, log_external_call, mark_preparation, observed_connection, send_log,
+)
 from ..repository import (
     fetch_news, fetch_ranked_news, fetch_news_by_ids, save_news_impressions,
     fetch_public_news, fetch_article_like_states,
@@ -28,6 +30,7 @@ def get_feed(
     body: FeedRequest, reader_id: str, request_id: str, *, cache: FeedPageCache | None = None,
 ) -> dict:
     """정렬 방식에 맞는 피드를 구성하고 반환 기록 저장 후 결과를 반환합니다."""
+    mark_preparation("service_entered")
     if body.sort_by == "recommended":
         return build_recommended_feed_response(
             reader_id, category=body.category, subcategory=body.subcategory, cursor=body.cursor,

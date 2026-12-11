@@ -401,6 +401,95 @@ Collector/IAM·대시보드·GCS 싱크는 로컬 코드 검증만으로 완료�
 [Nginx OpenTelemetry](https://nginx.org/en/docs/ngx_otel_module.html),
 [Cloud Run Collector](https://docs.cloud.google.com/stackdriver/docs/instrumentation/opentelemetry-collector-cloud-run).
 
+### 피드 요청의 첫 외부 호출 전 준비 시간
+
+`POST /v1/news/feed`의 `response.completed`와 `request.failed`에는 `preparation`을
+추가합니다. 정상 경로는 최초 외부 호출을 시작하는 시각에 관측을 마감합니다.
+최신순은 보통 `until="db.acquire_connection"`이며 추천순은 첫 추론 호출이 경계가
+될 수 있으므로 `until`을 확인합니다. 외부 호출 전에 끝난 인증/검증 실패는 응답 또는
+예외 시점까지 기록합니다. 기존 `timing.db_ms`나 `other_ms`의 계산 방식은 유지합니다.
+
+| 항목 | 측정 범위 |
+| --- | --- |
+| `preparation.total_ms` | WAS 접수부터 첫 외부 호출 시작까지. Cloud Run 인스턴스 기동 대기는 제외 |
+| `checkpoints_ms` | 추적 준비/수신 로그 완료/라우트 진입/본문 수신 완료/인증 배정/인증 시작과 종료/모델 검증 시작과 종료/핸들러 진입/서비스 진입의 접수 기준 경과시간 |
+| `intervals` | 실제로 기록된 경계들을 시간순으로 연결한 서로 겹치지 않는 구간. `from`, `to`, `duration_ms` 포함 |
+| `measurements.auth_dispatch_ms` | 비동기 사전 의존성부터 동기 인증 함수 진입까지. 스레드 실행 배정/최초 초기화/프레임워크 전달 비용을 포함하며 순수 큐 대기만의 시간은 아님 |
+| `measurements.auth_verify_ms` | 기존 독자 쿠키 검증 함수의 실행시간 |
+| `measurements.body_validation_ms` | 기존 Pydantic 본문 모델 검증 실행시간. 커서 검증 포함 |
+| `measurements.handler_dispatch_ms` | 모델 검증 종료부터 동기 라우터 함수 진입까지. 프레임워크의 후속 처리와 실행 배정을 포함 |
+| `measurements.body_receive_wait_ms` | ASGI `receive()`를 기다린 시간 합계. JSON 해석/모델 검증은 제외 |
+| `measurements.tracing_setup_ms`, `receipt_logging_ms` | 추적 준비 및 기존 요청 수신 로그 출력 구간 |
+| `body_chunks`, `body_bytes` | 본문 수신 청크 수와 바이트 수. 본문 내용은 저장하지 않음 |
+
+본문을 추가로 읽거나 버퍼에 모으지 않고 기존 `receive()` 결과를 그대로 전달합니다.
+쿠키/서명/독자 ID/본문 원문/커서 값/예외 원문은 새 필드에 기록하지 않습니다.
+인증과 검증의 동기/비동기 실행 방식 및 실패 응답은 유지합니다.
+실행되지 않은 경계는 누락하며 0ms로 가정하지 않습니다. `measurements`는
+`intervals` 내부의 상세 관측이므로 두 값을 더하지 않습니다. 준비 시간 역시 기존
+WAS 전체 시간에 포함되므로 전체 시간에 다시 합산하지 않습니다.
+추가 이벤트 대신 기존 응답/실패 로그에 요약하므로 요청당 로그 이벤트 수는 늘지 않습니다.
+
+### DB 연결 확보의 원인 구분
+
+[현재 / 로컬 구현] 기존 `db.response.received`의 `operation="acquire_connection"`에
+`connection_acquisition`을 추가합니다. 타임아웃 등 확보 실패는 기존 `db.call.failed`에
+같은 진단 정보를 남깁니다. 쿼리/commit/rollback 이벤트와 기존 `db_ms`,
+`db_pool_wait_ms` 집계는 유지합니다. 배포 후 발생한 요청부터 상세 분석이 가능합니다.
+
+| 필드 | 의미 |
+| --- | --- |
+| `acquire_ms` | 풀 연결 확보 시작부터 검사에 통과한 연결을 받을 때까지 |
+| `check_ms`, `checks` | 기존 연결 검사 콜백의 실제 실행시간 합계, 각 검사의 연결 ID/시작 위치/시간/성공 여부/오류 클래스/SQLSTATE |
+| `pool_wait_and_dispatch_ms` | 확보 전체에서 검사 시간을 뺀 값. 큐 대기 외에도 배정/스케줄링/내부 처리/검사 실패 후 재시도 대기 포함. 순수 큐 대기 시간으로 단정하지 않음 |
+| `connection_origin` | `reused`: 이전에 사용한 연결 / `precreated`: 사전 생성된 연결의 첫 사용 / `created_during_acquisition`: 확보 중 생성된 연결의 첫 사용 |
+| `connection_create_ms` | 이번에 받은 연결이 최초 생성될 당시의 실제 접속 시간. 재사용 시 현재 요청의 소요시간이 아님 |
+| `creation_overlap_ms` | 이번 확보 구간과 해당 연결의 생성 구간이 겹친 시간. 풀 대기와 겹치므로 다시 합산하지 않음 |
+| `connection_id`, `pool_id`, `backend_pid` | 연결/풀/DB 세션 식별. 연결 생성 로그 및 같은 연결의 이전 사용과 대조. 지표 라벨로 등록하지 않음 |
+| `connection_created_at`, `connection_age_ms`, `checkout_number` | 생성 시각/생성 후 경과시간/성공적으로 빌려준 누적 순번 |
+| `check_attempts`, `check_failures` | 확보 중 검사 횟수와 실패 횟수. 실패 후 다른 연결로 바뀌었는지는 `checks`의 연결 ID와 비교 |
+| `pool_before`, `pool_after` | 확보 전후의 풀 크기/가용 연결/대기자와 생성/실패 누적 통계. 같은 풀의 전체 요청에 대한 값이며 차이를 특정 요청의 대기 시간으로 해석하지 않음 |
+
+새 연결 생성은 풀의 백그라운드 작업에서 수행되므로 `db.connection.created` 또는
+`db.connection.create.failed` 이벤트로 별도 기록합니다. `pool_id`, `connection_id`,
+프로세스/리비전, 시작 시각과 소요시간으로 대조하며 배경 작업에 요청 ID를 임의로 붙이지
+않습니다. 확보가 실패해 받은 연결이 없는 경우에도 검사 이력과 풀 상태를 남기고,
+생성 실패 이벤트는 같은 풀/시각의 참고 근거로 사용합니다. 동시 요청 중 특정 요청이
+그 생성 실패를 직접 유발했다고 단정하지 않습니다.
+
+**`acquire_ms ≈ check_ms + pool_wait_and_dispatch_ms`입니다.** 연결 생성 시간은
+여기에 별도로 더하지 않습니다. 검사 콜백은 새 연결의 첫 사용 때도 실행되며,
+`previous_checkouts=0`과 연결 ID로 기존 연결 재검사와 구분합니다. 같은 연결의
+재검사가 느린지, 검사 실패 후 다른 연결을 기다렸는지, 확보 중 생성된 연결을
+받았는지까지 구분할 수 있지만 순수 큐 대기와 스케줄링의 정확한 분리는 하지 않습니다.
+
+공개 API인 `connection_class`/`check`/`connection()`/`get_stats()`만 사용하고 추가
+검사용 SQL은 실행하지 않습니다. 풀의 최소/최대 크기, 검사 방식, 확보 제한시간,
+저장 후 commit 및 연결 반환 순서는 유지합니다. 비밀번호/DSN/SQL/파라미터/
+예외 원문은 추가 로그에 기록하지 않습니다. 요청별 추가 이벤트 없이 기존 확보 로그를
+확장하며 새 연결 생성 시에만 이벤트가 늘어납니다. 동작 확인은 배포 후 실제 로그로
+진행하며 이번 변경에서 테스트/부하 요청은 실행하지 않았습니다.
+
+Cloud Logging에서 상세 로그를 찾는 필터:
+
+```text
+resource.type="cloud_run_revision"
+resource.labels.service_name="news-feed"
+jsonPayload.service="was"
+jsonPayload.operation="acquire_connection"
+jsonPayload.connection_acquisition:*
+```
+
+느린 요청은 `jsonPayload.request_id="운영 요청 ID"`를 더해 조회합니다. 반환된
+`connection_id`로 `db.connection.created`를 찾을 때는 요청 ID와 `operation`
+조건을 제거합니다. 생성 이벤트에는 두 값이 없습니다.
+롤백은 `app/db.py`의 계측 연결 클래스/검사/컨텍스트 매니저 연결과
+`app/observability.py`의 진단 정보 연결을 함께 되돌리면 됩니다. DB 스키마와
+Cloud Run/Cloud SQL 설정은 변경하지 않았습니다.
+
+공식 참고: [psycopg 풀 공개 API](https://www.psycopg.org/psycopg3/docs/api/pool.html),
+[백그라운드 연결과 풀 통계](https://www.psycopg.org/psycopg3/docs/advanced/pool.html).
+
 ## 기사 적재와 DB 관리
 
 Compose로 PostgreSQL을 시작하면 DB와 계정이 준비됩니다. **기사·좋아요 테이블과 기사 데이터는 적재 단계에서 준비**합니다. 적재기는 백엔드 루트의 `.env`에서 DB 접속값을 읽습니다.

@@ -3,8 +3,10 @@
 import os
 from typing import Annotated
 
-from fastapi import Cookie, HTTPException
+from fastapi import Cookie, Depends, HTTPException
 from itsdangerous import BadData, URLSafeTimedSerializer
+
+from .observability import mark_preparation
 
 READER_COOKIE = "news_reader"
 READER_MAX_AGE = 30 * 24 * 60 * 60
@@ -27,10 +29,20 @@ def read_reader_id(token: str | None) -> str | None:
     return reader_id if isinstance(reader_id, str) and reader_id else None
 
 
+async def _auth_dispatch_checkpoint() -> None:
+    # 동기 인증 의존성을 작업 스레드에 넘기기 직전의 경계입니다.
+    mark_preparation("auth_dispatch")
+
+
 def require_reader_id(
     token: Annotated[str | None, Cookie(alias=READER_COOKIE)] = None,
+    _dispatch: Annotated[None, Depends(_auth_dispatch_checkpoint)] = None,
 ) -> str:
-    reader_id = read_reader_id(token)
-    if reader_id is None:
-        raise HTTPException(status_code=401, detail="익명 독자 인증이 필요합니다.")
-    return reader_id
+    mark_preparation("auth_started")
+    try:
+        reader_id = read_reader_id(token)
+        if reader_id is None:
+            raise HTTPException(status_code=401, detail="익명 독자 인증이 필요합니다.")
+        return reader_id
+    finally:
+        mark_preparation("auth_finished")
